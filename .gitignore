@@ -1,0 +1,29 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Local runtime databases & generated audit reports
+database/*.db
+database/*.db-journal
+database/*.sqlite*
+reports/*
+!reports/.gitkeep
+
+# Testing & tooling caches
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# OS / Editor artifacts
+.DS_Store
+Thumbs.db
+*.log

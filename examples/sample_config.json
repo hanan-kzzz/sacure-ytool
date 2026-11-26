@@ -1,0 +1,22 @@
+{
+  "target_host": "127.0.0.1",
+  "profile": "simulated",
+  "http_port": 8080,
+  "https_port": 8443,
+  "rtsp_port": 8554,
+  "allowed_targets": [
+    "127.0.0.1",
+    "localhost",
+    "::1"
+  ],
+  "timeout_seconds": 5.0,
+  "max_requests": 40,
+  "max_auth_checks": 5,
+  "request_delay_seconds": 0.2,
+  "test_username": "lab_audit_test",
+  "dry_run": false,
+  "authorized_confirmed": false,
+  "verify_tls": false,
+  "reports_dir": "reports",
+  "db_path": "database/auditor.db"
+}
