@@ -12,9 +12,9 @@ from urllib.parse import parse_qs
 BASE_DIR = Path(__file__).resolve().parent
 LOGIN_FILE = BASE_DIR / "login.html"
 
-# Server-side credentials (same as the ones in login.html for lab testing)
-SERVER_USERNAME = "Hanan"
-SERVER_PASSWORD = "cctv@2026"
+# Server-side credentials — common default for lab testing
+SERVER_USERNAME = "admin"
+SERVER_PASSWORD = "admin123"
 
 
 class LocalHTTPServer(ThreadingHTTPServer):
