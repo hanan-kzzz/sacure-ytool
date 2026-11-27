@@ -130,14 +130,10 @@
   </main>
 
   <script>
-    // Default credentials for lab testing
-    const VALID_USERNAME = "Hanan";
-    const VALID_PASSWORD = "cctv@2026";
-
     const form = document.getElementById("login-form");
     const statusMessage = document.getElementById("login-status");
 
-    form.addEventListener("submit", function (event) {
+    form.addEventListener("submit", async function (event) {
       event.preventDefault();
       if (!form.reportValidity()) {
         return;
@@ -145,11 +141,22 @@
       const username = document.getElementById("username").value.trim();
       const password = document.getElementById("password").value;
 
-      if (username.toLowerCase() === VALID_USERNAME.toLowerCase() && password === VALID_PASSWORD) {
-        statusMessage.textContent = "Login successful!";
-        statusMessage.style.color = "#065f46";
-      } else {
-        statusMessage.textContent = "Invalid username or password.";
+      try {
+        const response = await fetch("/", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ username, password }),
+        });
+        const data = await response.json();
+        if (response.ok) {
+          statusMessage.textContent = data.message || "Login successful!";
+          statusMessage.style.color = "#065f46";
+        } else {
+          statusMessage.textContent = data.message || "Invalid username or password.";
+          statusMessage.style.color = "#991b1b";
+        }
+      } catch (err) {
+        statusMessage.textContent = "Unable to reach server.";
         statusMessage.style.color = "#991b1b";
       }
       statusMessage.hidden = false;
