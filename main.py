@@ -605,72 +605,78 @@ def _run_credential_scan(
 
     if src_username and src_password:
         discovered_pairs.append((src_username, src_password))
+        console.print("  [bold green]✓ Credentials found in page source! Stopping search.[/]")
 
-    # Step 2: Test wordlist pairs against the login form
-    wordlist_pairs = _load_wordlist_pairs(custom_wordlist)
-    if wordlist_pairs:
-        import time as _time
-        total = len(wordlist_pairs)
-        console.print(f"[*] Testing [bold]{total}[/] credential pairs from wordlist...\n")
-        for idx, (user, passwd) in enumerate(wordlist_pairs, 1):
-            # Show live testing output
-            pw_display = passwd if passwd else "(empty)"
-            progress_bar = f"[{idx}/{total}]"
-            print(f"  {progress_bar} Trying [bold]{user}[/] : [dim]{pw_display}[/]", end="\r", flush=True)
-
-            # Check form POST
-            match_found = False
+    # Step 2: Test wordlist pairs against the login form (only if not found in source)
+    if not discovered_pairs:
+        wordlist_pairs = _load_wordlist_pairs(custom_wordlist)
+        if wordlist_pairs:
+            import time as _time
+            total = len(wordlist_pairs)
+            console.print(f"[*] Testing [bold]{total}[/] credential pairs from wordlist...\n")
             try:
-                p_resp = session.post(
-                    post_endpoint,
-                    data={"username": user, "password": passwd},
-                    timeout=config.timeout_seconds,
-                    verify=False,
-                    allow_redirects=False,
-                )
-                if p_resp.status_code == 200:
-                    b_low = p_resp.text.lower()
-                    if any(tok in b_low for tok in ('"status": "success"', '"status":"success"', "login successful", '"authenticated": true')):
-                        match_found = True
-                    elif "invalid" not in b_low and "error" not in b_low and "fail" not in b_low:
-                        match_found = True
-                elif p_resp.status_code in (301, 302, 303, 307, 308):
-                    loc = p_resp.headers.get("Location", "").lower()
-                    if "login" not in loc and "error" not in loc:
-                        match_found = True
-            except Exception:
-                pass
+                for idx, (user, passwd) in enumerate(wordlist_pairs, 1):
+                    # Show live testing output
+                    pw_display = passwd if passwd else "(empty)"
+                    progress_bar = f"[{idx}/{total}]"
+                    print(f"  {progress_bar} Trying [bold]{user}[/] : [dim]{pw_display}[/]", end="\r", flush=True)
 
-            # Check JSON POST fallback if form POST didn't match
-            if not match_found:
-                try:
-                    j_resp = session.post(
-                        post_endpoint,
-                        json={"username": user, "password": passwd},
-                        timeout=config.timeout_seconds,
-                        verify=False,
-                        allow_redirects=False,
-                    )
-                    if j_resp.status_code == 200:
-                        jb_low = j_resp.text.lower()
-                        if any(tok in jb_low for tok in ('"status": "success"', '"status":"success"', "login successful", '"authenticated": true')):
-                            match_found = True
-                except Exception:
-                    pass
+                    # Check form POST
+                    match_found = False
+                    try:
+                        p_resp = session.post(
+                            post_endpoint,
+                            data={"username": user, "password": passwd},
+                            timeout=config.timeout_seconds,
+                            verify=False,
+                            allow_redirects=False,
+                        )
+                        if p_resp.status_code == 200:
+                            b_low = p_resp.text.lower()
+                            if any(tok in b_low for tok in ('"status": "success"', '"status":"success"', "login successful", '"authenticated": true')):
+                                match_found = True
+                            elif "invalid" not in b_low and "error" not in b_low and "fail" not in b_low:
+                                match_found = True
+                        elif p_resp.status_code in (301, 302, 303, 307, 308):
+                            loc = p_resp.headers.get("Location", "").lower()
+                            if "login" not in loc and "error" not in loc:
+                                match_found = True
+                    except Exception:
+                        pass
 
-            if match_found:
-                # Clear the progress line and show success
+                    # Check JSON POST fallback if form POST didn't match
+                    if not match_found:
+                        try:
+                            j_resp = session.post(
+                                post_endpoint,
+                                json={"username": user, "password": passwd},
+                                timeout=config.timeout_seconds,
+                                verify=False,
+                                allow_redirects=False,
+                            )
+                            if j_resp.status_code == 200:
+                                jb_low = j_resp.text.lower()
+                                if any(tok in jb_low for tok in ('"status": "success"', '"status":"success"', "login successful", '"authenticated": true')):
+                                    match_found = True
+                        except Exception:
+                            pass
+
+                    if match_found:
+                        # Clear the progress line and show success
+                        print(" " * 80, end="\r", flush=True)
+                        console.print(f"  [green]✓ MATCH![/] [bold cyan]{user}[/] : [bold green]{passwd}[/]")
+                        discovered_pairs.append((user, passwd))
+                        break  # Stop at first valid match
+                    else:
+                        # Show failed attempt briefly
+                        print(f"  {progress_bar} Trying {user} : {pw_display} ... ✗", end="\r", flush=True)
+
+                # Clear last progress line
                 print(" " * 80, end="\r", flush=True)
-                console.print(f"  [green]✓ MATCH![/] [bold cyan]{user}[/] : [bold green]{passwd}[/]")
-                discovered_pairs.append((user, passwd))
-                break  # Stop at first valid match
-            else:
-                # Show failed attempt briefly
-                print(f"  {progress_bar} Trying {user} : {pw_display} ... ✗", end="\r", flush=True)
-
-        # Clear last progress line
-        print(" " * 80, end="\r", flush=True)
-        console.print(f"  [dim]Tested {min(idx, total)}/{total} pairs[/]")
+                console.print(f"  [dim]Tested {min(idx, total)}/{total} pairs[/]")
+            except KeyboardInterrupt:
+                print(" " * 80, end="\r", flush=True)
+                console.print("  [yellow]Scan interrupted by user.[/]")
 
     # Deduplicate discovered pairs
     unique_pairs: list[tuple[str, str]] = []
