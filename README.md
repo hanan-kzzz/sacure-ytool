@@ -27,6 +27,7 @@ cctv-security-auditor/
 ├── config.py                # Device profiles, safety limits, allowlist & IP validation
 ├── requirements.txt         # Minimal dependencies (requests, rich)
 ├── install.sh               # Automated Linux installation & verification script
+├── install-termux.sh        # Automated Termux (Android) installation script
 ├── install.ps1              # Automated Windows PowerShell installation script
 ├── install.bat              # Windows Command Prompt wrapper for install.ps1
 ├── README.md
@@ -72,6 +73,37 @@ Activate the environment and start the application:
 ```bash
 source .venv/bin/activate
 python3 main.py
+```
+
+---
+
+## Termux (Android) Installation
+
+To run on Android via **Termux**:
+
+1. Open Termux and install Python + Git:
+```bash
+pkg update && pkg install python git -y
+```
+
+2. Clone or navigate to the repository:
+```bash
+cd cctv-security-auditor
+```
+
+3. Run the Termux installer:
+```bash
+chmod +x install-termux.sh
+./install-termux.sh
+```
+
+4. Run the auditor:
+```bash
+# Instant URL credential finder:
+python main.py https://instaprivacy-lab.netlify.app/
+
+# Or open interactive menu:
+python main.py
 ```
 
 ---

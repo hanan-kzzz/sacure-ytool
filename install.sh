@@ -24,28 +24,41 @@ if ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)'; 
 fi
 echo "[OK] Found Python ${PYTHON_VERSION}."
 
-# Check venv module availability
-if ! python3 -m venv --help >/dev/null 2>&1; then
-    echo "[ERROR] python3-venv module is unavailable."
-    echo "Install it first (e.g., sudo apt install python3-venv)."
-    exit 1
+# Detect Termux on Android
+IS_TERMUX=0
+if [[ -n "${TERMUX_VERSION:-}" ]] || [[ -d "/data/data/com.termux" ]]; then
+    IS_TERMUX=1
+    echo "[INFO] Termux environment detected."
 fi
 
-# 2. Create virtual environment
-if [[ ! -d "${VENV_DIR}" ]]; then
-    echo "[INFO] Creating virtual environment at ${VENV_DIR}..."
-    python3 -m venv "${VENV_DIR}"
+if [[ "$IS_TERMUX" -eq 1 ]]; then
+    echo "[INFO] Installing dependencies directly via pip in Termux..."
+    python3 -m pip install --upgrade pip --quiet 2>/dev/null || true
+    python3 -m pip install --break-system-packages -r "${SCRIPT_DIR}/requirements.txt" 2>/dev/null || python3 -m pip install -r "${SCRIPT_DIR}/requirements.txt"
 else
-    echo "[OK] Reusing existing virtual environment at ${VENV_DIR}."
+    # Check venv module availability on standard Linux
+    if ! python3 -m venv --help >/dev/null 2>&1; then
+        echo "[ERROR] python3-venv module is unavailable."
+        echo "Install it first (e.g., sudo apt install python3-venv)."
+        exit 1
+    fi
+
+    # 2. Create virtual environment
+    if [[ ! -d "${VENV_DIR}" ]]; then
+        echo "[INFO] Creating virtual environment at ${VENV_DIR}..."
+        python3 -m venv "${VENV_DIR}"
+    else
+        echo "[OK] Reusing existing virtual environment at ${VENV_DIR}."
+    fi
+
+    # shellcheck disable=SC1091
+    source "${VENV_DIR}/bin/activate"
+
+    # 3. Install dependencies
+    echo "[INFO] Upgrading pip and installing dependencies..."
+    python -m pip install --upgrade pip --quiet
+    python -m pip install -r "${SCRIPT_DIR}/requirements.txt"
 fi
-
-# shellcheck disable=SC1091
-source "${VENV_DIR}/bin/activate"
-
-# 3. Install dependencies
-echo "[INFO] Upgrading pip and installing dependencies..."
-python -m pip install --upgrade pip --quiet
-python -m pip install -r "${SCRIPT_DIR}/requirements.txt"
 
 # 4. Create necessary directories
 echo "[INFO] Ensuring required directories exist..."
