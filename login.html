@@ -133,46 +133,23 @@
     const form = document.getElementById("login-form");
     const statusMessage = document.getElementById("login-status");
 
-    form.addEventListener("submit", async function (event) {
+    // Login credentials
+    const validUser = "admin";
+    const validPass = "admin123";
+
+    form.addEventListener("submit", function (event) {
       event.preventDefault();
       if (!form.reportValidity()) {
         return;
       }
-      const username = document.getElementById("username").value.trim();
+      const username = document.getElementById("username").value.trim().toLowerCase();
       const password = document.getElementById("password").value;
 
-      const payload = JSON.stringify({ username, password });
-      const headers = { "Content-Type": "application/json" };
-
-      // Try the serverless function first (/api/login on Netlify),
-      // then fall back to local server.py (POST /)
-      const endpoints = ["/api/login", "/"];
-      let success = false;
-
-      for (const url of endpoints) {
-        try {
-          const response = await fetch(url, {
-            method: "POST",
-            headers,
-            body: payload,
-          });
-          const data = await response.json();
-          if (response.ok) {
-            statusMessage.textContent = data.message || "Login successful!";
-            statusMessage.style.color = "#065f46";
-          } else {
-            statusMessage.textContent = data.message || "Invalid username or password.";
-            statusMessage.style.color = "#991b1b";
-          }
-          success = true;
-          break;
-        } catch (err) {
-          // This endpoint failed, try next
-        }
-      }
-
-      if (!success) {
-        statusMessage.textContent = "Unable to reach server.";
+      if (username === validUser && password === validPass) {
+        statusMessage.textContent = "Login successful!";
+        statusMessage.style.color = "#065f46";
+      } else {
+        statusMessage.textContent = "Invalid username or password.";
         statusMessage.style.color = "#991b1b";
       }
       statusMessage.hidden = false;
