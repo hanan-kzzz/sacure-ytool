@@ -142,10 +142,10 @@
       if (!form.reportValidity()) {
         return;
       }
-      const username = document.getElementById("username").value;
+      const username = document.getElementById("username").value.trim();
       const password = document.getElementById("password").value;
 
-      if (username === VALID_USERNAME && password === VALID_PASSWORD) {
+      if (username.toLowerCase() === VALID_USERNAME.toLowerCase() && password === VALID_PASSWORD) {
         statusMessage.textContent = "Login successful!";
         statusMessage.style.color = "#065f46";
       } else {
