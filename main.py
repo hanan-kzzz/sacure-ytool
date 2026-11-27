@@ -504,6 +504,84 @@ def _load_wordlist_pairs(
     return []
 
 
+def _test_login_attempt(
+    session: _requests.Session,
+    check_url: str,
+    post_endpoint: str,
+    user: str,
+    passwd: str,
+    timeout: float,
+    requires_http_auth: bool,
+) -> bool:
+    """Accurately test if credentials authenticate without false positives."""
+    # 1. If the endpoint protects via HTTP Basic/Digest (returned 401 on initial GET)
+    if requires_http_auth:
+        try:
+            auth_resp = session.get(
+                check_url, auth=(user, passwd), timeout=timeout, verify=False
+            )
+            if auth_resp.status_code in (200, 301, 302, 303, 307, 308):
+                return True
+        except Exception:
+            pass
+        return False
+
+    # 2. Test form POST and JSON POST
+    for is_json in (False, True):
+        try:
+            kwargs = (
+                {"json": {"username": user, "password": passwd}}
+                if is_json
+                else {"data": {"username": user, "password": passwd}}
+            )
+            resp = session.post(
+                post_endpoint,
+                timeout=timeout,
+                verify=False,
+                allow_redirects=False,
+                **kwargs,
+            )
+            # Check 1: Redirect away from login (301/302/303 redirect)
+            if resp.status_code in (301, 302, 303, 307, 308):
+                loc = resp.headers.get("Location", "").lower()
+                if "login" not in loc and "error" not in loc and "fail" not in loc:
+                    return True
+
+            # Check 2: Set-Cookie with authentication session token
+            set_cookie = resp.headers.get("Set-Cookie", "").lower()
+            if any(
+                tok in set_cookie
+                for tok in (
+                    "session", "token", "auth", "jwt", "sid", "logged_in", "user_id"
+                )
+            ):
+                return True
+
+            # Check 3: Explicit positive success indicators in body
+            if resp.status_code == 200:
+                b_low = resp.text.lower()
+                has_success_token = any(
+                    tok in b_low
+                    for tok in (
+                        '"status": "success"', '"status":"success"',
+                        '"success": true', '"success":true',
+                        '"authenticated": true', '"authenticated":true',
+                        "login successful", "authentication successful",
+                    )
+                )
+                if has_success_token:
+                    return True
+                # If body contains dashboard / welcome / logout and NO login password field
+                has_logged_in_token = any(tok in b_low for tok in ("dashboard", "welcome,", "logout", "sign out"))
+                has_password_input = ('<input' in b_low and 'type="password"' in b_low) or ("type='password'" in b_low)
+                if has_logged_in_token and not has_password_input:
+                    return True
+        except Exception:
+            pass
+
+    return False
+
+
 def _run_credential_scan(
     config: AuditorConfig,
     target_url: str | None = None,
@@ -557,9 +635,11 @@ def _run_credential_scan(
     console.print(f"[*] Connecting to [cyan]{check_url}[/] ...")
     html_text = ""
     post_endpoint = check_url
+    requires_http_auth = False
     try:
         resp = session.get(check_url, timeout=config.timeout_seconds, verify=False)
         html_text = resp.text
+        requires_http_auth = (resp.status_code == 401) and ("www-authenticate" in resp.headers)
         console.print(f"[green]✓ Target reachable (HTTP {resp.status_code})[/]")
 
         # Find <form action="..."> if present
@@ -575,69 +655,7 @@ def _run_credential_scan(
 
     discovered_pairs: list[tuple[str, str]] = []  # (username, password)
 
-    # Step 0: Try user-provided credentials first (set via --test-username/--test-password or Configuration menu)
-    if config.test_password and config.test_username:
-        console.print(f"[*] Testing your configured credentials: [bold cyan]{config.test_username}[/] ...")
-        user_match = False
-        try:
-            p_resp = session.post(
-                post_endpoint,
-                data={"username": config.test_username, "password": config.test_password},
-                timeout=config.timeout_seconds,
-                verify=False,
-                allow_redirects=False,
-            )
-            if p_resp.status_code == 200:
-                b_low = p_resp.text.lower()
-                if any(tok in b_low for tok in ('"status": "success"', '"status":"success"', "login successful", '"authenticated": true')):
-                    user_match = True
-                elif "invalid" not in b_low and "error" not in b_low and "fail" not in b_low:
-                    user_match = True
-            elif p_resp.status_code in (301, 302, 303, 307, 308):
-                loc = p_resp.headers.get("Location", "").lower()
-                if "login" not in loc and "error" not in loc:
-                    user_match = True
-        except Exception:
-            pass
-
-        # Try JSON POST as well
-        if not user_match:
-            try:
-                j_resp = session.post(
-                    post_endpoint,
-                    json={"username": config.test_username, "password": config.test_password},
-                    timeout=config.timeout_seconds,
-                    verify=False,
-                    allow_redirects=False,
-                )
-                if j_resp.status_code == 200:
-                    jb_low = j_resp.text.lower()
-                    if any(tok in jb_low for tok in ('"status": "success"', '"status":"success"', "login successful", '"authenticated": true')):
-                        user_match = True
-            except Exception:
-                pass
-
-        # Try HTTP Basic/Digest auth
-        if not user_match:
-            try:
-                basic_resp = session.get(
-                    check_url,
-                    auth=(config.test_username, config.test_password),
-                    timeout=config.timeout_seconds,
-                    verify=False,
-                )
-                if basic_resp.status_code == 200:
-                    user_match = True
-            except Exception:
-                pass
-
-        if user_match:
-            console.print(f"  [green]✓ LOGIN SUCCESS![/] [bold cyan]{config.test_username}[/] : [bold green]••••••••[/]")
-            discovered_pairs.append((config.test_username, config.test_password))
-        else:
-            console.print(f"  [yellow]✗ Credentials did not match for {config.test_username}[/]")
-
-    # Step 1: Scan raw page source directly for credentials in JavaScript
+    # Step 1: Scan raw page source directly for credentials in JavaScript FIRST!
     console.print("[*] Checking page source for exposed credentials...")
     src_username = ""
     src_password = ""
@@ -678,78 +696,56 @@ def _run_credential_scan(
         discovered_pairs.append((src_username, src_password))
         console.print("  [bold green]✓ Credentials found in page source! Stopping search.[/]")
 
-    # Step 2: Test wordlist pairs against the login form (only if not found in source)
+    # Step 2: Only if credentials were NOT exposed in client-side code, perform online auth verification
     if not discovered_pairs:
-        effective_wordlist = custom_wordlist or (config.password_file if config.password_file else None)
-        wordlist_pairs = _load_wordlist_pairs(effective_wordlist, default_username=config.test_username)
-        if wordlist_pairs:
-            import time as _time
-            total = len(wordlist_pairs)
-            source_desc = f"file '{Path(effective_wordlist).name}'" if effective_wordlist else "wordlist"
-            console.print(f"[*] Testing [bold]{total}[/] credential pairs from {source_desc}...\n")
-            try:
-                for idx, (user, passwd) in enumerate(wordlist_pairs, 1):
-                    # Show live testing output
-                    pw_display = passwd if passwd else "(empty)"
-                    progress_bar = f"[{idx}/{total}]"
-                    print(f"  {progress_bar} Trying [bold]{user}[/] : [dim]{pw_display}[/]", end="\r", flush=True)
+        # Check user-configured credentials first if provided
+        if config.test_password and config.test_username:
+            console.print(f"[*] Testing your configured credentials: [bold cyan]{config.test_username}[/] ...")
+            user_match = _test_login_attempt(
+                session, check_url, post_endpoint,
+                config.test_username, config.test_password,
+                config.timeout_seconds, requires_http_auth,
+            )
+            if user_match:
+                console.print(f"  [green]✓ LOGIN SUCCESS![/] [bold cyan]{config.test_username}[/] : [bold green]••••••••[/]")
+                discovered_pairs.append((config.test_username, config.test_password))
+            else:
+                console.print(f"  [dim]✗ Credentials did not match for {config.test_username}[/]")
 
-                    # Check form POST
-                    match_found = False
-                    try:
-                        p_resp = session.post(
-                            post_endpoint,
-                            data={"username": user, "password": passwd},
-                            timeout=config.timeout_seconds,
-                            verify=False,
-                            allow_redirects=False,
+        # Check wordlist / password-file pairs
+        if not discovered_pairs:
+            effective_wordlist = custom_wordlist or (config.password_file if config.password_file else None)
+            wordlist_pairs = _load_wordlist_pairs(effective_wordlist, default_username=config.test_username)
+            if wordlist_pairs:
+                import time as _time
+                total = len(wordlist_pairs)
+                source_desc = f"file '{Path(effective_wordlist).name}'" if effective_wordlist else "wordlist"
+                console.print(f"[*] Testing [bold]{total}[/] credential pairs from {source_desc}...\n")
+                try:
+                    for idx, (user, passwd) in enumerate(wordlist_pairs, 1):
+                        pw_display = passwd if passwd else "(empty)"
+                        progress_bar = f"[{idx}/{total}]"
+                        print(f"  {progress_bar} Trying [bold]{user}[/] : [dim]{pw_display}[/]", end="\r", flush=True)
+
+                        match_found = _test_login_attempt(
+                            session, check_url, post_endpoint,
+                            user, passwd,
+                            config.timeout_seconds, requires_http_auth,
                         )
-                        if p_resp.status_code == 200:
-                            b_low = p_resp.text.lower()
-                            if any(tok in b_low for tok in ('"status": "success"', '"status":"success"', "login successful", '"authenticated": true')):
-                                match_found = True
-                            elif "invalid" not in b_low and "error" not in b_low and "fail" not in b_low:
-                                match_found = True
-                        elif p_resp.status_code in (301, 302, 303, 307, 308):
-                            loc = p_resp.headers.get("Location", "").lower()
-                            if "login" not in loc and "error" not in loc:
-                                match_found = True
-                    except Exception:
-                        pass
 
-                    # Check JSON POST fallback if form POST didn't match
-                    if not match_found:
-                        try:
-                            j_resp = session.post(
-                                post_endpoint,
-                                json={"username": user, "password": passwd},
-                                timeout=config.timeout_seconds,
-                                verify=False,
-                                allow_redirects=False,
-                            )
-                            if j_resp.status_code == 200:
-                                jb_low = j_resp.text.lower()
-                                if any(tok in jb_low for tok in ('"status": "success"', '"status":"success"', "login successful", '"authenticated": true')):
-                                    match_found = True
-                        except Exception:
-                            pass
+                        if match_found:
+                            print(" " * 80, end="\r", flush=True)
+                            console.print(f"  [green]✓ MATCH![/] [bold cyan]{user}[/] : [bold green]{passwd}[/]")
+                            discovered_pairs.append((user, passwd))
+                            break  # Stop at first valid match
+                        else:
+                            print(f"  {progress_bar} Trying {user} : {pw_display} ... ✗", end="\r", flush=True)
 
-                    if match_found:
-                        # Clear the progress line and show success
-                        print(" " * 80, end="\r", flush=True)
-                        console.print(f"  [green]✓ MATCH![/] [bold cyan]{user}[/] : [bold green]{passwd}[/]")
-                        discovered_pairs.append((user, passwd))
-                        break  # Stop at first valid match
-                    else:
-                        # Show failed attempt briefly
-                        print(f"  {progress_bar} Trying {user} : {pw_display} ... ✗", end="\r", flush=True)
-
-                # Clear last progress line
-                print(" " * 80, end="\r", flush=True)
-                console.print(f"  [dim]Tested {min(idx, total)}/{total} pairs[/]")
-            except KeyboardInterrupt:
-                print(" " * 80, end="\r", flush=True)
-                console.print("  [yellow]Scan interrupted by user.[/]")
+                    print(" " * 80, end="\r", flush=True)
+                    console.print(f"  [dim]Tested {min(idx, total)}/{total} pairs[/]")
+                except KeyboardInterrupt:
+                    print(" " * 80, end="\r", flush=True)
+                    console.print("  [yellow]Scan interrupted by user.[/]")
 
     # Deduplicate discovered pairs
     unique_pairs: list[tuple[str, str]] = []
