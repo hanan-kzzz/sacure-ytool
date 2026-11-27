@@ -21,8 +21,7 @@ A defensive Python command-line security auditing application for **Linux and Wi
 
 ```text
 cctv-security-auditor/
-├── main.py                  # Rich interactive 11-option menu & argparse CLI
-├── find_login.py            # Simple URL paste credential finder tool
+├── main.py                  # Interactive CLI entry point & instant URL credential finder
 ├── login.html               # Laboratory CCTV login interface
 ├── server.py                # Local web server for lab testing
 ├── config.py                # Device profiles, safety limits, allowlist & IP validation
