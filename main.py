@@ -179,6 +179,9 @@ def print_banner(config: AuditorConfig) -> None:
     mode_label = "[bold cyan]DRY-RUN (Safe Simulation)[/]" if config.dry_run else "[bold green]Active Authorized Audit[/]"
     auth_label = "[green]Confirmed (session)[/]" if config.authorized_confirmed else "[yellow]Pending Confirmation[/]"
 
+    pw_status = 'Set' if config.test_password else 'Not Set'
+    if config.password_file:
+        pw_status += f" (from {Path(config.password_file).name})"
     summary_text = (
         f"[bold white]{APP_NAME}[/] [dim]v{APP_VERSION}[/dim]\n"
         f"[dim]Defensive HTTP + RTSP Security Assessment Tool for Authorized Lab Environments[/dim]\n\n"
@@ -186,7 +189,7 @@ def print_banner(config: AuditorConfig) -> None:
         f"Ports       : HTTP={config.http_port}, HTTPS={config.https_port}, RTSP={config.rtsp_port}   |   "
         f"Timeout={config.timeout_seconds}s\n"
         f"Limits      : MaxRequests={config.max_requests}, MaxAuthChecks={config.max_auth_checks}, "
-        f"TestUser={config.test_username}\n"
+        f"TestUser={config.test_username}, Password={pw_status}\n"
         f"Mode        : {mode_label}   |   Authorization : {auth_label}"
     )
     console.print(Panel(summary_text, border_style="blue", padding=(1, 2)))
@@ -462,8 +465,11 @@ def _export_report_files(
     return created
 
 
-def _load_wordlist_pairs(custom_path: str | Path | None = None) -> list[tuple[str, str]]:
-    """Load username:password pairs from the credentials wordlist file."""
+def _load_wordlist_pairs(
+    custom_path: str | Path | None = None,
+    default_username: str = "admin",
+) -> list[tuple[str, str]]:
+    """Load username:password pairs from the credentials wordlist or password file."""
     search_paths = []
     if custom_path:
         search_paths.append(Path(custom_path))
@@ -485,6 +491,9 @@ def _load_wordlist_pairs(custom_path: str | Path | None = None) -> list[tuple[st
                     if ":" in line:
                         u, pw = line.split(":", 1)
                         pairs.append((u.strip(), pw.strip()))
+                    else:
+                        # Plain password line: pair with the designated test username
+                        pairs.append((default_username, line))
             seen: set[tuple[str, str]] = set()
             unique: list[tuple[str, str]] = []
             for item in pairs:
@@ -566,6 +575,68 @@ def _run_credential_scan(
 
     discovered_pairs: list[tuple[str, str]] = []  # (username, password)
 
+    # Step 0: Try user-provided credentials first (set via --test-username/--test-password or Configuration menu)
+    if config.test_password and config.test_username:
+        console.print(f"[*] Testing your configured credentials: [bold cyan]{config.test_username}[/] ...")
+        user_match = False
+        try:
+            p_resp = session.post(
+                post_endpoint,
+                data={"username": config.test_username, "password": config.test_password},
+                timeout=config.timeout_seconds,
+                verify=False,
+                allow_redirects=False,
+            )
+            if p_resp.status_code == 200:
+                b_low = p_resp.text.lower()
+                if any(tok in b_low for tok in ('"status": "success"', '"status":"success"', "login successful", '"authenticated": true')):
+                    user_match = True
+                elif "invalid" not in b_low and "error" not in b_low and "fail" not in b_low:
+                    user_match = True
+            elif p_resp.status_code in (301, 302, 303, 307, 308):
+                loc = p_resp.headers.get("Location", "").lower()
+                if "login" not in loc and "error" not in loc:
+                    user_match = True
+        except Exception:
+            pass
+
+        # Try JSON POST as well
+        if not user_match:
+            try:
+                j_resp = session.post(
+                    post_endpoint,
+                    json={"username": config.test_username, "password": config.test_password},
+                    timeout=config.timeout_seconds,
+                    verify=False,
+                    allow_redirects=False,
+                )
+                if j_resp.status_code == 200:
+                    jb_low = j_resp.text.lower()
+                    if any(tok in jb_low for tok in ('"status": "success"', '"status":"success"', "login successful", '"authenticated": true')):
+                        user_match = True
+            except Exception:
+                pass
+
+        # Try HTTP Basic/Digest auth
+        if not user_match:
+            try:
+                basic_resp = session.get(
+                    check_url,
+                    auth=(config.test_username, config.test_password),
+                    timeout=config.timeout_seconds,
+                    verify=False,
+                )
+                if basic_resp.status_code == 200:
+                    user_match = True
+            except Exception:
+                pass
+
+        if user_match:
+            console.print(f"  [green]✓ LOGIN SUCCESS![/] [bold cyan]{config.test_username}[/] : [bold green]••••••••[/]")
+            discovered_pairs.append((config.test_username, config.test_password))
+        else:
+            console.print(f"  [yellow]✗ Credentials did not match for {config.test_username}[/]")
+
     # Step 1: Scan raw page source directly for credentials in JavaScript
     console.print("[*] Checking page source for exposed credentials...")
     src_username = ""
@@ -609,11 +680,13 @@ def _run_credential_scan(
 
     # Step 2: Test wordlist pairs against the login form (only if not found in source)
     if not discovered_pairs:
-        wordlist_pairs = _load_wordlist_pairs(custom_wordlist)
+        effective_wordlist = custom_wordlist or (config.password_file if config.password_file else None)
+        wordlist_pairs = _load_wordlist_pairs(effective_wordlist, default_username=config.test_username)
         if wordlist_pairs:
             import time as _time
             total = len(wordlist_pairs)
-            console.print(f"[*] Testing [bold]{total}[/] credential pairs from wordlist...\n")
+            source_desc = f"file '{Path(effective_wordlist).name}'" if effective_wordlist else "wordlist"
+            console.print(f"[*] Testing [bold]{total}[/] credential pairs from {source_desc}...\n")
             try:
                 for idx, (user, passwd) in enumerate(wordlist_pairs, 1):
                     # Show live testing output
@@ -839,6 +912,49 @@ def prompt_set_target(config: AuditorConfig) -> bool:
         return False
 
 
+def prompt_set_credentials(config: AuditorConfig) -> None:
+    """Prompt the user in the terminal to set or update known test account credentials."""
+    pw_status = "[green]•••••••• (Set)[/]" if config.test_password else "[yellow](Not Set)[/]"
+    if config.password_file:
+        pw_status += f" [dim](file: {Path(config.password_file).name})[/]"
+    console.print(
+        Panel(
+            "[bold white]Set Test Account Credentials[/]\n"
+            f"[dim]Current Username :[/] [bold cyan]{config.test_username}[/]\n"
+            f"[dim]Current Password :[/] {pw_status}\n\n"
+            "[dim]Enter a password directly, or use [bold cyan]@filepath[/bold cyan] (e.g. @passwords.txt) to load from file.\n"
+            "Stored in volatile memory only for this session. Never saved to disk, JSON, or reports.[/]",
+            border_style="cyan",
+        )
+    )
+    new_user = Prompt.ask("Enter username (or press Enter to keep current)", default=config.test_username).strip()
+    if new_user:
+        config.test_username = new_user
+
+    new_pw = Prompt.ask("Enter password or @path/to/password.txt (leave blank to keep unchanged)", default="").strip()
+    if new_pw.startswith("@"):
+        filepath = new_pw[1:].strip()
+        p = Path(filepath)
+        if p.is_file():
+            config.password_file = str(p)
+            with p.open("r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    line = line.strip()
+                    if line and not line.startswith("#"):
+                        config.test_password = line.split(":", 1)[1].strip() if ":" in line else line
+                        break
+            console.print(f"[green]✓ Loaded password from file '{filepath}' for user '{config.test_username}' (memory-only).[/]\n")
+        else:
+            console.print(f"[red]Error: file '{filepath}' not found.[/]\n")
+    elif new_pw:
+        config.test_password = new_pw
+        config.password_file = ""
+        console.print(f"[green]✓ Username set to '{config.test_username}' and password updated (memory-only).[/]\n")
+    else:
+        console.print(f"[green]✓ Username set to '{config.test_username}'. Password unchanged.[/]\n")
+    config.clamp_limits()
+
+
 def menu_configure(config: AuditorConfig) -> None:
     """Menu Option 9: interactive configuration editor with safety policy enforcement."""
     while True:
@@ -852,7 +968,10 @@ def menu_configure(config: AuditorConfig) -> None:
         cfg_table.add_row("3", "Ports (HTTP / HTTPS / RTSP)", f"{config.http_port} / {config.https_port} / {config.rtsp_port}")
         cfg_table.add_row("4", "Timeout & Delays", f"timeout={config.timeout_seconds}s, delay={config.request_delay_seconds}s")
         cfg_table.add_row("5", "Request & Auth Check Caps", f"max_requests={config.max_requests}, max_auth_checks={config.max_auth_checks}")
-        cfg_table.add_row("6", "Test Account Username", config.test_username)
+        pw_str = '••••••••' if config.test_password else '(not set)'
+        if config.password_file:
+            pw_str += f" [from {Path(config.password_file).name}]"
+        cfg_table.add_row("6", "Test Account Credentials", f"User: {config.test_username}  |  Password: {pw_str}")
         cfg_table.add_row("7", "Dry-Run Safe Simulation Mode", str(config.dry_run))
         cfg_table.add_row("8", "Local Lab Allowlist", ", ".join(config.allowed_targets))
         cfg_table.add_row("9", "Save Configuration to JSON", "(non-sensitive settings only)")
@@ -896,10 +1015,7 @@ def menu_configure(config: AuditorConfig) -> None:
             )
             config.clamp_limits()
         elif choice == "6":
-            config.test_username = Prompt.ask(
-                "Designated single test account username", default=config.test_username
-            ).strip()
-            config.clamp_limits()
+            prompt_set_credentials(config)
         elif choice == "7":
             config.dry_run = Confirm.ask("Enable Dry-Run Safe Simulation Mode?", default=config.dry_run)
         elif choice == "8":
@@ -967,6 +1083,7 @@ def interactive_loop(config: AuditorConfig, db: AuditDatabase) -> int:
         menu_table.add_column("Key", style="bold cyan", width=4, justify="right")
         menu_table.add_column("Action", style="white")
         menu_table.add_row("0", "Change Target Domain / IP")
+        menu_table.add_row("C", "Set / Change Test Account Credentials (Username & Password)")
         menu_table.add_row("1", "Find Username & Password (Instant URL Scanner)")
         menu_table.add_row("2", "HTTP Security Audit")
         menu_table.add_row("3", "RTSP Security Audit")
@@ -982,9 +1099,13 @@ def interactive_loop(config: AuditorConfig, db: AuditDatabase) -> int:
 
         choice = Prompt.ask(
             "Select an option",
-            choices=[str(i) for i in range(0, 12)],
+            choices=[str(i) for i in range(0, 12)] + ["c", "C"],
             default="1",
         )
+
+        if choice.lower() == "c":
+            prompt_set_credentials(config)
+            continue
 
         if choice == "0":
             prompt_set_target(config)
@@ -1076,6 +1197,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--delay", type=float, help="Delay between requests in seconds.")
     parser.add_argument("--test-username", type=str, help="Single designated test account username.")
+    parser.add_argument("--test-password", type=str, help="Password for the designated test account (runtime only, never saved).")
+    parser.add_argument(
+        "--password-file",
+        "--pass-file",
+        type=str,
+        dest="password_file",
+        help="Path to file containing password(s) (one per line, or single password).",
+    )
     parser.add_argument(
         "--export",
         choices=["none", "txt", "json", "both"],
@@ -1132,6 +1261,22 @@ def apply_cli_args(args: argparse.Namespace) -> AuditorConfig:
         config.request_delay_seconds = args.delay
     if args.test_username:
         config.test_username = args.test_username
+    if args.test_password:
+        config.test_password = args.test_password
+    if getattr(args, "password_file", None):
+        pw_file = Path(args.password_file)
+        if not pw_file.is_file():
+            raise FileNotFoundError(f"Password file not found: {args.password_file}")
+        config.password_file = str(pw_file)
+        with pw_file.open("r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    if ":" in line:
+                        config.test_password = line.split(":", 1)[1].strip()
+                    else:
+                        config.test_password = line
+                    break
     if args.output_dir:
         config.reports_dir = args.output_dir
     if args.db_path:
@@ -1205,7 +1350,8 @@ def main(argv: list[str] | None = None) -> int:
                 "--confirm-authorized (or use --dry-run for safe simulation)."
             )
             return 2
-        _run_credential_scan(config, custom_wordlist=getattr(args, "wordlist", None))
+        custom_wl = getattr(args, "wordlist", None) or getattr(args, "password_file", None)
+        _run_credential_scan(config, custom_wordlist=custom_wl)
         return 0
 
     if args.audit:

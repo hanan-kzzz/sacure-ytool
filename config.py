@@ -403,6 +403,8 @@ class AuditorConfig:
     max_auth_checks: int = 5
     request_delay_seconds: float = 0.2
     test_username: str = "lab_audit_test"
+    test_password: str = ""
+    password_file: str = ""
     dry_run: bool = False
     authorized_confirmed: bool = False
     verify_tls: bool = False
@@ -432,6 +434,7 @@ class AuditorConfig:
         )
         if not self.test_username.strip():
             self.test_username = "lab_audit_test"
+        # test_password is runtime-only: never persisted, never displayed in full
 
     def get_profile(self) -> DeviceProfile:
         """Return the active DeviceProfile."""
@@ -463,9 +466,12 @@ class AuditorConfig:
         return result
 
     def to_safe_dict(self) -> dict[str, Any]:
-        """Serialize configuration while never persisting session authorization flags."""
+        """Serialize configuration while never persisting session authorization flags or passwords."""
         data = asdict(self)
         data["authorized_confirmed"] = False
+        # NEVER persist the test password or password file path to disk
+        data.pop("test_password", None)
+        data.pop("password_file", None)
         return data
 
     def save_json(self, path: str | Path) -> Path:
@@ -499,6 +505,7 @@ class AuditorConfig:
             "verify_tls",
             "reports_dir",
             "db_path",
+            # test_password is intentionally NOT in allowed_fields — never load from disk
         }
         filtered = {k: v for k, v in raw.items() if k in allowed_fields}
         # Never restore authorized_confirmed=True from disk

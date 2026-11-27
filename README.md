@@ -170,18 +170,31 @@ Launch the interactive Rich interface:
 python3 main.py
 ```
 
-Menu options (`python3 main.py` also prompts for target domain/IP at startup, or press Enter to keep `127.0.0.1`):
+Menu options:
 0. **Change Target Domain / IP**
-1. **HTTP Security Audit**
-2. **RTSP Security Audit**
-3. **Complete CCTV Security Audit**
-4. **Authentication Security Assessment**
-5. **Rate-Limiting Assessment**
-6. **SQL Injection Prevention Assessment**
-7. **View Previous Audit Reports**
-8. **Export Security Report**
-9. **Application Configuration**
-10. **Exit**
+C. **Set / Change Test Account Credentials** (interactive prompt for username & password)
+1. **Find Username & Password** (Instant URL Scanner)
+2. **HTTP Security Audit**
+3. **RTSP Security Audit**
+4. **Complete CCTV Security Audit**
+5. **Authentication Security Assessment**
+6. **Rate-Limiting Assessment**
+7. **SQL Injection Prevention Assessment**
+8. **View Previous Audit Reports**
+9. **Export Security Report**
+10. **Application Configuration**
+11. **Exit**
+
+You can also pass test credentials on the command line or from a secure file:
+```bash
+# Option A: Read password(s) from a text file (recommended — avoids showing in shell history)
+python main.py --target 192.168.1.100 --test-username "Ghssalanallur" --password-file "passwords.txt"
+
+# Option B: Pass directly in the command line (memory-only, never saved to disk)
+python main.py --target 192.168.1.100 --test-username "Ghssalanallur" --test-password "your_password"
+
+# Option C: In the interactive menu (option C), enter @passwords.txt when prompted for password
+```
 
 ### 2. Testing Against the Local Simulated CCTV Server
 
