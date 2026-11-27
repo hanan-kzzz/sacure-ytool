@@ -17,6 +17,7 @@ from modules.authentication import (
     evaluate_challenge_configuration,
     evaluate_login_form_html,
     parse_www_authenticate,
+    scan_exposed_credentials,
 )
 from modules.reporting import (
     BudgetExceededError,
@@ -410,6 +411,10 @@ def run_http_audit(
                     if form_findings and "Form" not in result.auth_mechanisms:
                         result.auth_mechanisms.append("Form")
                     result.findings.extend(form_findings)
+
+                    # Scan page source for hardcoded credentials
+                    cred_findings = scan_exposed_credentials(url, resp.text)
+                    result.findings.extend(cred_findings)
 
             # Check sensitive info endpoints for missing authentication
             for info_path in profile.http_info_paths:

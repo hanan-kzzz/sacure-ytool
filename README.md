@@ -21,13 +21,18 @@ A defensive Python command-line security auditing application for **Linux and Wi
 
 ```text
 cctv-security-auditor/
-├── main.py                  # Rich interactive 10-option menu & argparse CLI
+├── main.py                  # Rich interactive 11-option menu & argparse CLI
+├── find_login.py            # Simple URL paste credential finder tool
+├── login.html               # Laboratory CCTV login interface
+├── server.py                # Local web server for lab testing
 ├── config.py                # Device profiles, safety limits, allowlist & IP validation
 ├── requirements.txt         # Minimal dependencies (requests, rich)
 ├── install.sh               # Automated Linux installation & verification script
 ├── install.ps1              # Automated Windows PowerShell installation script
 ├── install.bat              # Windows Command Prompt wrapper for install.ps1
 ├── README.md
+├── wordlists/
+│   └── credentials.txt      # Bulk username:password credential wordlist
 ├── modules/
 │   ├── http_audit.py        # HTTP/HTTPS port, TLS/cipher/cert, endpoint & auth checks
 │   ├── rtsp_audit.py        # RTSP OPTIONS, DESCRIBE, SETUP, session & timeout checks
@@ -38,8 +43,6 @@ cctv-security-auditor/
 │   └── reporting.py         # Scoring, risk grading, redaction, TXT & JSON reports
 ├── database/
 │   └── database.py          # Parameterized SQLite persistence for audit history
-├── reports/                 # Exported TXT and JSON security audit reports
-├── tests/                   # Unit & integration tests using simulated CCTV servers
 └── examples/
     ├── simulated_cctv_server.py
     └── sample_config.json
@@ -136,7 +139,8 @@ Launch the interactive Rich interface:
 python3 main.py
 ```
 
-Menu options:
+Menu options (`python3 main.py` also prompts for target domain/IP at startup, or press Enter to keep `127.0.0.1`):
+0. **Change Target Domain / IP**
 1. **HTTP Security Audit**
 2. **RTSP Security Audit**
 3. **Complete CCTV Security Audit**

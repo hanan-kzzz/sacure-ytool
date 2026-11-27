@@ -38,6 +38,37 @@ _CSRF_HINT_RE = re.compile(
     r"(csrf|_token|authenticity_token|xsrf|nonce|anti[-_]?forgery)", re.IGNORECASE
 )
 
+# Patterns for detecting hardcoded credentials exposed in client-side page source
+_JS_CREDENTIAL_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    # const/let/var SOMETHING_USERNAME = "value"  or  VALID_PASSWORD = 'value'
+    ("variable_assignment", re.compile(
+        r"""(?:const|let|var)\s+([A-Za-z_]\w*(?:user(?:name)?|login|account)\w*)\s*=\s*["']([^"']+)["']""",
+        re.IGNORECASE,
+    )),
+    ("variable_assignment", re.compile(
+        r"""(?:const|let|var)\s+([A-Za-z_]\w*(?:passw(?:or)?d|secret|pin|credential)\w*)\s*=\s*["']([^"']+)["']""",
+        re.IGNORECASE,
+    )),
+    # username: "value" or password: "value" in object literals
+    ("object_literal", re.compile(
+        r"""["']?(user(?:name)?|login|account)["']?\s*[:=]\s*["']([^"']{1,64})["']""",
+        re.IGNORECASE,
+    )),
+    ("object_literal", re.compile(
+        r"""["']?(passw(?:or)?d|secret|pin|credential)["']?\s*[:=]\s*["']([^"']{1,64})["']""",
+        re.IGNORECASE,
+    )),
+    # HTML comments: <!-- username: admin  password: admin123 -->
+    ("html_comment", re.compile(
+        r"<!--[^>]*?((?:user(?:name)?|login)\s*[:=]\s*\S+)[^>]*?-->",
+        re.IGNORECASE,
+    )),
+    ("html_comment", re.compile(
+        r"<!--[^>]*?((?:passw(?:or)?d|secret|pin)\s*[:=]\s*\S+)[^>]*?-->",
+        re.IGNORECASE,
+    )),
+]
+
 
 @dataclass
 class DigestChallenge:
@@ -596,6 +627,76 @@ def evaluate_login_form_html(target_url: str, html_body: str, is_https: bool) ->
     return findings
 
 
+def scan_exposed_credentials(target_url: str, html_body: str) -> list[Finding]:
+    """Scan HTML/JS page source for hardcoded credentials exposed to the client.
+
+    Returns findings listing every username/password-like value found in
+    JavaScript variables, object literals, or HTML comments.
+    """
+    findings: list[Finding] = []
+    if not html_body:
+        return findings
+
+    exposed_items: list[tuple[str, str, str]] = []  # (source_type, field_name, value)
+
+    for source_type, pattern in _JS_CREDENTIAL_PATTERNS:
+        for match in pattern.finditer(html_body):
+            field_name = match.group(1).strip()
+            value = match.group(2).strip() if match.lastindex and match.lastindex >= 2 else ""
+            if not value:
+                continue
+            # Skip common false positives
+            if value.lower() in {"text", "password", "hidden", "submit", "button",
+                                 "username", "true", "false", "null", "undefined",
+                                 "password", "current-password"}:
+                continue
+            if len(value) > 128 or value.startswith("function"):
+                continue
+            exposed_items.append((source_type, field_name, value))
+
+    if not exposed_items:
+        return findings
+
+    # Deduplicate by (field_name, value)
+    seen: set[tuple[str, str]] = set()
+    unique_items: list[tuple[str, str, str]] = []
+    for src, name, val in exposed_items:
+        key = (name.lower(), val)
+        if key not in seen:
+            seen.add(key)
+            unique_items.append((src, name, val))
+
+    evidence_lines = []
+    for src, name, val in unique_items:
+        evidence_lines.append(f"  [{src}] {name} = \"{val}\"")
+
+    findings.append(
+        Finding(
+            finding_code="HTTP-HARDCODED-CREDENTIALS",
+            module="authentication",
+            category="Credential Exposure",
+            severity=Severity.CRITICAL,
+            title="Hardcoded Credentials Exposed in Client-Side Page Source",
+            target=target_url,
+            description=(
+                f"The login page HTML/JavaScript source contains {len(unique_items)} "
+                f"hardcoded credential value(s) visible to any user who views the page source. "
+                "An attacker can read these values directly from the browser developer tools "
+                "or by fetching the page and gain full authenticated access."
+            ),
+            evidence="Exposed credentials found in page source:\n" + "\n".join(evidence_lines),
+            remediation=(
+                "NEVER embed usernames, passwords, API keys, or secrets in client-side "
+                "HTML or JavaScript. Move all credential validation to server-side code "
+                "and use secure session tokens after authentication."
+            ),
+            reference="CWE-798: Use of Hard-coded Credentials",
+        )
+    )
+
+    return findings
+
+
 def discover_http_login_endpoint(
     client: SafeHttpClient,
     config: AuditorConfig,
@@ -742,6 +843,7 @@ def run_authentication_assessment(
                     if "Form" not in mechanisms_found:
                         mechanisms_found.append("Form")
                     findings.extend(evaluate_login_form_html(url, resp.text, is_https))
+                    findings.extend(scan_exposed_credentials(url, resp.text))
 
             # Check sensitive info endpoints for missing authentication
             for info_path in profile.http_info_paths:

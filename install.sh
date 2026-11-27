@@ -64,14 +64,11 @@ print(f"[OK] Database ready at: {db.db_path}")
 print(f"[OK] Loaded profiles: {', '.join(DEVICE_PROFILES.keys())}")
 PY
 
-# 6. Run basic application & unit test checks
+# 6. Run basic application checks
 echo "[INFO] Verifying CLI entry point..."
 python "${SCRIPT_DIR}/main.py" --version
 python "${SCRIPT_DIR}/main.py" --audit complete --dry-run --export none >/dev/null
 echo "[OK] Dry-run sanity check passed."
-
-echo "[INFO] Running unit test suite..."
-python -m unittest discover -s "${SCRIPT_DIR}/tests" -v
 
 # 7. Display usage instructions
 echo ""

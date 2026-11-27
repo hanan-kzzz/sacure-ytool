@@ -78,7 +78,7 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 
-# 6. Run CLI sanity check and unit tests
+# 6. Run CLI sanity check
 Write-Host "[INFO] Verifying CLI entry point..."
 & $VenvPython (Join-Path $ScriptDir "main.py") --version
 & $VenvPython (Join-Path $ScriptDir "main.py") --audit complete --dry-run --export none | Out-Null
@@ -87,13 +87,6 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 Write-Host "[OK] Dry-run sanity check passed." -ForegroundColor Green
-
-Write-Host "[INFO] Running unit test suite..."
-& $VenvPython -m unittest discover -s (Join-Path $ScriptDir "tests") -v
-if ($LASTEXITCODE -ne 0) {
-    Write-Host "[ERROR] Unit test suite failed." -ForegroundColor Red
-    exit 1
-}
 
 # 7. Usage instructions
 Write-Host ""

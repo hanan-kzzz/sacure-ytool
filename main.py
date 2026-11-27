@@ -139,6 +139,7 @@ from config import (
 )
 from database.database import AuditDatabase
 from modules.authentication import run_authentication_assessment
+from modules.authentication import scan_exposed_credentials, SafeHttpClient
 from modules.http_audit import run_http_audit
 from modules.rate_limit import run_rate_limit_assessment
 from modules.reporting import (
@@ -461,8 +462,98 @@ def _export_report_files(
     return created
 
 
+def _run_credential_scan(config: AuditorConfig) -> None:
+    """Menu Option 7 / --scan-credentials: fetch login pages and print any exposed credentials."""
+    import socket as _sock
+
+    config.validate_target()
+    profile = config.get_profile()
+    budget = RequestBudget(max_requests=config.max_requests, delay_seconds=config.request_delay_seconds)
+
+    # Find an open HTTP(S) port
+    scheme: str | None = None
+    port: int | None = None
+    for candidate_scheme, candidate_port in [("https", config.https_port), ("http", config.http_port)]:
+        try:
+            with _sock.create_connection((config.target_host, candidate_port), timeout=config.timeout_seconds):
+                scheme, port = candidate_scheme, candidate_port
+                break
+        except OSError:
+            continue
+
+    if scheme is None or port is None:
+        console.print(f"[red]✗ Cannot connect to HTTP:{config.http_port} or HTTPS:{config.https_port} on {config.target_host}[/]")
+        return
+
+    import re as _re
+
+    base_url = f"{scheme}://{config.target_host}:{port}"
+    all_creds: list[tuple[str, str, str]] = []  # (url, field_name, value)
+
+    with SafeHttpClient(config, budget=budget) as client:
+        for path in profile.http_login_paths:
+            if budget.remaining <= 0:
+                break
+            url = f"{base_url}{path}"
+            try:
+                resp, _ = client.request("GET", url)
+            except Exception:
+                continue
+
+            if resp.status_code != 200:
+                continue
+
+            findings = scan_exposed_credentials(url, resp.text)
+            if findings:
+                # Parse the evidence to extract individual credentials
+                for finding in findings:
+                    for line in finding.evidence.splitlines():
+                        line = line.strip()
+                        if not line or line.startswith("Exposed"):
+                            continue
+                        # Lines look like: [variable_assignment] VALID_USERNAME = "admin"
+                        match = _re.match(r'\[.*?\]\s+(\S+)\s*=\s*"(.+)"', line)
+                        if match:
+                            value = match.group(2)
+                            if value == "[REDACTED]":
+                                continue
+                            all_creds.append((url, match.group(1), value))
+                break  # Found a login page, no need to check more paths
+
+    if not all_creds:
+        console.print(f"\n[yellow]  ✗ No exposed credentials found on {base_url}[/]\n")
+        return
+
+    # Deduplicate by (normalized_field, value)
+    seen: set[tuple[str, str]] = set()
+    unique_creds: list[tuple[str, str, str]] = []
+    for url, field_name, value in all_creds:
+        display_name = field_name.replace("VALID_", "").replace("_", " ").title()
+        key = (display_name.lower(), value)
+        if key not in seen:
+            seen.add(key)
+            unique_creds.append((url, display_name, value))
+
+    console.print("")
+    console.print(Panel(
+        f"[bold green]Credentials Found on {base_url}[/]",
+        border_style="green",
+    ))
+    console.print("")
+
+    cred_table = Table(box=box.ROUNDED, show_header=True)
+    cred_table.add_column("Field", style="cyan bold")
+    cred_table.add_column("Value", style="bold white on red")
+
+    for url, display_name, value in unique_creds:
+        cred_table.add_row(display_name, value)
+
+    console.print(cred_table)
+    console.print("")
+
+
 def menu_view_previous_reports(db: AuditDatabase) -> AuditReport | None:
-    """Menu Option 7: browse previous SQLite audit runs and inspect one."""
+    """Menu Option 8: browse previous SQLite audit runs and inspect one."""
     runs = db.list_audit_runs(limit=25)
     if not runs:
         console.print("[yellow]No previous audit reports found in local database.[/]")
@@ -536,6 +627,56 @@ def menu_export_report(
         console.print(f"[green]Saved report:[/] {path}")
 
 
+def _extract_host_input(raw_input_str: str) -> str:
+    """Normalize interactive terminal host input while preserving validation checks."""
+    cleaned = raw_input_str.strip()
+    if "://" in cleaned and not any(tok in cleaned for tok in ("@", "*", ",")):
+        from urllib.parse import urlparse
+
+        parsed = urlparse(cleaned)
+        if parsed.scheme in {"http", "https"} and parsed.hostname:
+            return parsed.hostname
+    return cleaned
+
+
+def prompt_set_target(config: AuditorConfig) -> bool:
+    """Prompt the user in the terminal to enter a target IP or local domain without editing files."""
+    previous_host = config.target_host
+    raw = Prompt.ask(
+        "Enter target domain or IP (press Enter to keep current)",
+        default=config.target_host,
+    ).strip()
+
+    if not raw or raw == config.target_host:
+        return True
+
+    candidate = _extract_host_input(raw)
+    try:
+        config.target_host = candidate
+        config.validate_target()
+        config.authorized_confirmed = False
+        console.print(f"[green]Target updated to {candidate}.[/]")
+        return True
+    except TargetValidationError as exc:
+        msg = str(exc)
+        if "is not in the configured local laboratory allowlist" in msg:
+            if Confirm.ask(
+                f"{msg}\nAdd authorized local lab target '{candidate}' to session allowlist?",
+                default=True,
+            ):
+                try:
+                    config.add_allowed_target(candidate)
+                    config.authorized_confirmed = False
+                    console.print(f"[green]Added '{candidate}' to session allowlist and set as target.[/]")
+                    return True
+                except TargetValidationError as exc2:
+                    console.print(f"[red]Rejected:[/] {exc2}")
+        else:
+            console.print(f"[red]Rejected by safety policy:[/] {exc}")
+        config.target_host = previous_host
+        return False
+
+
 def menu_configure(config: AuditorConfig) -> None:
     """Menu Option 9: interactive configuration editor with safety policy enforcement."""
     while True:
@@ -560,29 +701,7 @@ def menu_configure(config: AuditorConfig) -> None:
         if choice == "0":
             break
         if choice == "1":
-            new_host = Prompt.ask("Enter single local lab IP/hostname", default=config.target_host).strip()
-            try:
-                config.target_host = new_host
-                config.validate_target()
-                config.authorized_confirmed = False
-                console.print(f"[green]Target updated to {new_host}.[/]")
-            except TargetValidationError as exc:
-                msg = str(exc)
-                if "is not in the configured local laboratory allowlist" in msg:
-                    if Confirm.ask(
-                        f"{msg}\nIs '{new_host}' an authorized private laboratory device to add to the allowlist?",
-                        default=False,
-                    ):
-                        try:
-                            config.add_allowed_target(new_host)
-                            config.authorized_confirmed = False
-                            console.print(f"[green]Added '{new_host}' to lab allowlist and set as target.[/]")
-                            continue
-                        except TargetValidationError as exc2:
-                            console.print(f"[red]Rejected:[/] {exc2}")
-                else:
-                    console.print(f"[red]Rejected by safety policy:[/] {exc}")
-                config.target_host = "127.0.0.1"
+            prompt_set_target(config)
         elif choice == "2":
             keys = list(DEVICE_PROFILES.keys())
             for k in keys:
@@ -637,7 +756,7 @@ def menu_configure(config: AuditorConfig) -> None:
 
 
 def interactive_loop(config: AuditorConfig, db: AuditDatabase) -> int:
-    """Run the interactive 10-option Rich CLI menu."""
+    """Run the interactive Rich CLI menu."""
     last_report: AuditReport | None = None
     menu_actions = {
         "1": ("HTTP Security Audit", "http"),
@@ -648,32 +767,47 @@ def interactive_loop(config: AuditorConfig, db: AuditDatabase) -> int:
         "6": ("SQL Injection Prevention Assessment", "sql-safety"),
     }
 
+    print_banner(config)
+    prompt_set_target(config)
+
     while True:
         print_banner(config)
         menu_table = Table(title="Main Menu", box=box.ROUNDED, show_header=False)
         menu_table.add_column("Key", style="bold cyan", width=4, justify="right")
         menu_table.add_column("Action", style="white")
+        menu_table.add_row("0", "Change Target Domain / IP")
         menu_table.add_row("1", "HTTP Security Audit")
         menu_table.add_row("2", "RTSP Security Audit")
         menu_table.add_row("3", "Complete CCTV Security Audit")
         menu_table.add_row("4", "Authentication Security Assessment")
         menu_table.add_row("5", "Rate-Limiting Assessment")
         menu_table.add_row("6", "SQL Injection Prevention Assessment")
-        menu_table.add_row("7", "View Previous Audit Reports")
-        menu_table.add_row("8", "Export Security Report")
-        menu_table.add_row("9", "Application Configuration")
-        menu_table.add_row("10", "Exit")
+        menu_table.add_row("7", "Scan Login Page for Credentials")
+        menu_table.add_row("8", "View Previous Audit Reports")
+        menu_table.add_row("9", "Export Security Report")
+        menu_table.add_row("10", "Application Configuration")
+        menu_table.add_row("11", "Exit")
         console.print(menu_table)
 
         choice = Prompt.ask(
             "Select an option",
-            choices=[str(i) for i in range(1, 11)],
-            default="10",
+            choices=[str(i) for i in range(0, 12)],
+            default="11",
         )
 
-        if choice == "10":
+        if choice == "0":
+            prompt_set_target(config)
+            continue
+
+        if choice == "11":
             console.print("[cyan]Exiting CCTV Security Auditor.[/]")
             return 0
+
+        if choice == "7":
+            if not confirm_authorization_interactive(config):
+                continue
+            _run_credential_scan(config)
+            continue
 
         if choice in menu_actions:
             if not confirm_authorization_interactive(config):
@@ -688,13 +822,13 @@ def interactive_loop(config: AuditorConfig, db: AuditDatabase) -> int:
                         console.print(f"[green]Saved report:[/] {path}")
             except (TargetValidationError, PermissionError, ValueError) as exc:
                 console.print(f"[bold red]Audit Error:[/] {exc}")
-        elif choice == "7":
+        elif choice == "8":
             viewed = menu_view_previous_reports(db)
             if viewed is not None:
                 last_report = viewed
-        elif choice == "8":
-            menu_export_report(config, db, last_report)
         elif choice == "9":
+            menu_export_report(config, db, last_report)
+        elif choice == "10":
             menu_configure(config)
 
 
@@ -761,6 +895,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--list-reports",
         action="store_true",
         help="List saved audit runs from SQLite and exit.",
+    )
+    parser.add_argument(
+        "--scan-credentials",
+        action="store_true",
+        help="Scan login page for exposed credentials and print them.",
     )
     return parser
 
@@ -837,6 +976,21 @@ def main(argv: list[str] | None = None) -> int:
                 str(row["completed_at"]),
             )
         console.print(table)
+        return 0
+
+    if getattr(args, "scan_credentials", False):
+        try:
+            config.validate_target()
+        except TargetValidationError as exc:
+            console.print(f"[bold red]Target Blocked:[/] {exc}")
+            return 2
+        if not config.dry_run and not config.authorized_confirmed:
+            console.print(
+                "[bold red]Authorization Required:[/] --scan-credentials requires "
+                "--confirm-authorized (or use --dry-run for safe simulation)."
+            )
+            return 2
+        _run_credential_scan(config)
         return 0
 
     if args.audit:
