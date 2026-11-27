@@ -1,5 +1,6 @@
 <!DOCTYPE html>
 <html lang="en">
+
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -110,29 +111,18 @@
     }
   </style>
 </head>
+
 <body>
   <main class="login-card">
     <h1>Login</h1>
     <form id="login-form" method="post">
       <div class="field">
         <label for="username">Username</label>
-        <input
-          id="username"
-          name="username"
-          type="text"
-          autocomplete="username"
-          required
-        >
+        <input id="username" name="username" type="text" autocomplete="username" required>
       </div>
       <div class="field">
         <label for="password">Password</label>
-        <input
-          id="password"
-          name="password"
-          type="password"
-          autocomplete="current-password"
-          required
-        >
+        <input id="password" name="password" type="password" autocomplete="current-password" required>
       </div>
       <button type="submit">Login</button>
       <p id="login-status" class="status" aria-live="polite" hidden></p>
@@ -141,7 +131,7 @@
 
   <script>
     // Default credentials for lab testing
-    const VALID_USERNAME = "operator";
+    const VALID_USERNAME = "Hanan";
     const VALID_PASSWORD = "cctv@2026";
 
     const form = document.getElementById("login-form");
@@ -166,4 +156,5 @@
     });
   </script>
 </body>
+
 </html>
