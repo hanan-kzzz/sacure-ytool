@@ -133,23 +133,30 @@
     const form = document.getElementById("login-form");
     const statusMessage = document.getElementById("login-status");
 
-    // Login credentials
-    const validUser = "admin";
-    const validPass = "admin123";
-
-    form.addEventListener("submit", function (event) {
+    form.addEventListener("submit", async function (event) {
       event.preventDefault();
       if (!form.reportValidity()) {
         return;
       }
-      const username = document.getElementById("username").value.trim().toLowerCase();
+      const username = document.getElementById("username").value.trim();
       const password = document.getElementById("password").value;
 
-      if (username === validUser && password === validPass) {
-        statusMessage.textContent = "Login successful!";
-        statusMessage.style.color = "#065f46";
-      } else {
-        statusMessage.textContent = "Invalid username or password.";
+      try {
+        const response = await fetch(window.location.pathname || "/", {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({ username, password })
+        });
+        const result = await response.json();
+        if (response.ok && result.status === "success") {
+          statusMessage.textContent = "Login successful!";
+          statusMessage.style.color = "#065f46";
+        } else {
+          statusMessage.textContent = result.message || "Invalid username or password.";
+          statusMessage.style.color = "#991b1b";
+        }
+      } catch (err) {
+        statusMessage.textContent = "Unable to connect to authentication service.";
         statusMessage.style.color = "#991b1b";
       }
       statusMessage.hidden = false;
