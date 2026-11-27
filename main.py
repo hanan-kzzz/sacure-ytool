@@ -557,29 +557,48 @@ def _run_credential_scan(config: AuditorConfig, target_url: str | None = None) -
         console.print(f"[bold red]✗ Could not connect to {check_url}:[/] {exc}")
         return []
 
-    discovered_creds: list[tuple[str, str]] = []
+    discovered_pairs: list[tuple[str, str]] = []  # (username, password)
 
     # Step 1: Scan client-side page source (JavaScript / HTML comments)
     console.print("[*] Checking page source for exposed credentials...")
     source_findings = scan_exposed_credentials(check_url, html_text)
-    for finding in source_findings:
-        for line in finding.evidence.splitlines():
-            line = line.strip()
-            if not line or line.startswith("Exposed"):
-                continue
-            match = _re.match(r'\[.*?\]\s+(\S+)\s*=\s*"(.+)"', line)
-            if match:
-                field_name = match.group(1)
-                val = match.group(2)
-                if val != "[REDACTED]":
-                    clean_field = field_name.replace("VALID_", "").replace("_", " ").title()
-                    discovered_creds.append((clean_field, val))
+    if source_findings:
+        # Extract username/password values from evidence lines
+        src_username = ""
+        src_password = ""
+        for finding in source_findings:
+            for line in finding.evidence.splitlines():
+                line = line.strip()
+                if not line or line.startswith("Exposed"):
+                    continue
+                match = _re.match(r'\[.*?\]\s+(\S+)\s*=\s*"(.+)"', line)
+                if match:
+                    field_name = match.group(1).lower()
+                    val = match.group(2)
+                    if val == "[REDACTED]":
+                        continue
+                    # Detect if this is a username or password field
+                    if any(tok in field_name for tok in ("user", "login", "account", "name")):
+                        src_username = val
+                        console.print(f"  [green]✓ Found username in source:[/] [bold cyan]{val}[/]")
+                    elif any(tok in field_name for tok in ("pass", "secret", "pin", "credential")):
+                        src_password = val
+                        console.print(f"  [green]✓ Found password in source:[/] [bold green]{val}[/]")
+        if src_username and src_password:
+            discovered_pairs.append((src_username, src_password))
 
     # Step 2: Test wordlist pairs against the login form
     wordlist_pairs = _load_wordlist_pairs()
     if wordlist_pairs:
-        console.print(f"[*] Testing [bold]{len(wordlist_pairs)}[/] credential pairs from wordlist...")
-        for user, passwd in wordlist_pairs:
+        import time as _time
+        total = len(wordlist_pairs)
+        console.print(f"[*] Testing [bold]{total}[/] credential pairs from wordlist...\n")
+        for idx, (user, passwd) in enumerate(wordlist_pairs, 1):
+            # Show live testing output
+            pw_display = passwd if passwd else "(empty)"
+            progress_bar = f"[{idx}/{total}]"
+            print(f"  {progress_bar} Trying [bold]{user}[/] : [dim]{pw_display}[/]", end="\r", flush=True)
+
             # Check form POST
             match_found = False
             try:
@@ -621,31 +640,30 @@ def _run_credential_scan(config: AuditorConfig, target_url: str | None = None) -
                     pass
 
             if match_found:
-                discovered_creds.append(("Username", user))
-                discovered_creds.append(("Password", passwd))
+                # Clear the progress line and show success
+                print(" " * 80, end="\r", flush=True)
+                console.print(f"  [green]✓ MATCH![/] [bold cyan]{user}[/] : [bold green]{passwd}[/]")
+                discovered_pairs.append((user, passwd))
                 break  # Stop at first valid match
+            else:
+                # Show failed attempt briefly
+                print(f"  {progress_bar} Trying {user} : {pw_display} ... ✗", end="\r", flush=True)
+
+        # Clear last progress line
+        print(" " * 80, end="\r", flush=True)
+        console.print(f"  [dim]Tested {min(idx, total)}/{total} pairs[/]")
 
     # Display results
-    if discovered_creds:
-        # Group into distinct (username, password) pairs
-        pairs_dict: dict[str, str] = {}
-        curr_user = ""
-        for k, v in discovered_creds:
-            if k == "Username":
-                curr_user = v
-            elif k == "Password" and curr_user:
-                pairs_dict[curr_user] = v
-                curr_user = ""
-
+    if discovered_pairs:
         console.print("")
         result_table = Table(box=box.ROUNDED, show_header=True, title="✓ CREDENTIALS DISCOVERED")
         result_table.add_column("Username", style="bold cyan")
         result_table.add_column("Password", style="bold green on black")
-        for u_val, p_val in pairs_dict.items():
+        for u_val, p_val in discovered_pairs:
             result_table.add_row(u_val, p_val)
 
         console.print(Panel(result_table, border_style="green", padding=(1, 2)))
-        return list(pairs_dict.items())
+        return discovered_pairs
     else:
         console.print("\n[yellow]  [-] No matching credentials found in page source or wordlist.[/]\n")
         return []
