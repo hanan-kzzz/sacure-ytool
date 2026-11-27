@@ -747,6 +747,39 @@ def _run_credential_scan(
                     print(" " * 80, end="\r", flush=True)
                     console.print("  [yellow]Scan interrupted by user.[/]")
 
+        # If custom password file didn't match, also test built-in factory defaults wordlist
+        if not discovered_pairs and effective_wordlist:
+            default_pairs = _load_wordlist_pairs(None, default_username=config.test_username)
+            if default_pairs:
+                import time as _time
+                total_def = len(default_pairs)
+                console.print(f"\n[*] Testing built-in CCTV factory wordlist ({total_def} default pairs)...\n")
+                try:
+                    for idx, (user, passwd) in enumerate(default_pairs, 1):
+                        pw_display = passwd if passwd else "(empty)"
+                        progress_bar = f"[{idx}/{total_def}]"
+                        print(f"  {progress_bar} Trying [bold]{user}[/] : [dim]{pw_display}[/]", end="\r", flush=True)
+
+                        match_found = _test_login_attempt(
+                            session, check_url, post_endpoint,
+                            user, passwd,
+                            config.timeout_seconds, requires_http_auth,
+                        )
+
+                        if match_found:
+                            print(" " * 80, end="\r", flush=True)
+                            console.print(f"  [green]✓ MATCH![/] [bold cyan]{user}[/] : [bold green]{passwd}[/]")
+                            discovered_pairs.append((user, passwd))
+                            break  # Stop at first valid match
+                        else:
+                            print(f"  {progress_bar} Trying {user} : {pw_display} ... ✗", end="\r", flush=True)
+
+                    print(" " * 80, end="\r", flush=True)
+                    console.print(f"  [dim]Tested {min(idx, total_def)}/{total_def} factory pairs[/]")
+                except KeyboardInterrupt:
+                    print(" " * 80, end="\r", flush=True)
+                    console.print("  [yellow]Scan interrupted by user.[/]")
+
     # Deduplicate discovered pairs
     unique_pairs: list[tuple[str, str]] = []
     seen_pairs: set[tuple[str, str]] = set()
