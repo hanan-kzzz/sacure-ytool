@@ -78,7 +78,9 @@ class LoginPageHandler(BaseHTTPRequestHandler):
                 username = params.get("username", [""])[0]
                 password = params.get("password", [""])[0]
 
-            if username.strip().lower() == SERVER_USERNAME.lower() and password == SERVER_PASSWORD:
+            valid_users = {SERVER_USERNAME.lower(), "ghssalanallur", "ghssalr9078.principal@gmail.com"}
+            valid_passwords = {SERVER_PASSWORD, "alanallur@09078"}
+            if username.strip().lower() in valid_users and password in valid_passwords:
                 self._send_json(200, {"status": "success", "message": "Login successful"})
             else:
                 self._send_json(401, {"status": "error", "message": "Invalid username or password"})
