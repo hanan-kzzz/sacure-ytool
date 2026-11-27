@@ -462,15 +462,18 @@ def _export_report_files(
     return created
 
 
-def _load_wordlist_pairs() -> list[tuple[str, str]]:
+def _load_wordlist_pairs(custom_path: str | Path | None = None) -> list[tuple[str, str]]:
     """Load username:password pairs from the credentials wordlist file."""
-    search_paths = [
+    search_paths = []
+    if custom_path:
+        search_paths.append(Path(custom_path))
+    search_paths.extend([
         Path(__file__).resolve().parent / "wordlists" / "credentials.txt",
         Path(__file__).resolve().parent / "credentials.txt",
         Path("wordlists/credentials.txt"),
         Path("/media/sf_scurity_tool/cctv-security-auditor/wordlists/credentials.txt"),
         Path("/media/sf_scurity_tool/wordlists/credentials.txt"),
-    ]
+    ])
     for p in search_paths:
         if p.is_file():
             pairs: list[tuple[str, str]] = []
@@ -492,7 +495,11 @@ def _load_wordlist_pairs() -> list[tuple[str, str]]:
     return []
 
 
-def _run_credential_scan(config: AuditorConfig, target_url: str | None = None) -> list[tuple[str, str]]:
+def _run_credential_scan(
+    config: AuditorConfig,
+    target_url: str | None = None,
+    custom_wordlist: str | Path | None = None,
+) -> list[tuple[str, str]]:
     """Single-click credential finder: scans page source and tests the credentials wordlist."""
     import re as _re
     import requests as _requests
@@ -559,36 +566,48 @@ def _run_credential_scan(config: AuditorConfig, target_url: str | None = None) -
 
     discovered_pairs: list[tuple[str, str]] = []  # (username, password)
 
-    # Step 1: Scan client-side page source (JavaScript / HTML comments)
+    # Step 1: Scan raw page source directly for credentials in JavaScript
     console.print("[*] Checking page source for exposed credentials...")
-    source_findings = scan_exposed_credentials(check_url, html_text)
-    if source_findings:
-        # Extract username/password values from evidence lines
-        src_username = ""
-        src_password = ""
-        for finding in source_findings:
-            for line in finding.evidence.splitlines():
-                line = line.strip()
-                if not line or line.startswith("Exposed"):
-                    continue
-                match = _re.match(r'\[.*?\]\s+(\S+)\s*=\s*"(.+)"', line)
-                if match:
-                    field_name = match.group(1).lower()
-                    val = match.group(2)
-                    if val == "[REDACTED]":
-                        continue
-                    # Detect if this is a username or password field
-                    if any(tok in field_name for tok in ("user", "login", "account", "name")):
-                        src_username = val
-                        console.print(f"  [green]✓ Found username in source:[/] [bold cyan]{val}[/]")
-                    elif any(tok in field_name for tok in ("pass", "secret", "pin", "credential")):
-                        src_password = val
-                        console.print(f"  [green]✓ Found password in source:[/] [bold green]{val}[/]")
-        if src_username and src_password:
-            discovered_pairs.append((src_username, src_password))
+    src_username = ""
+    src_password = ""
+
+    # Pattern: const/let/var someUserVar = "value"
+    user_var_matches = _re.findall(
+        r"""(?:const|let|var)\s+([A-Za-z_]\w*)\s*=\s*["']([^"']+)["']""",
+        html_text,
+    )
+    for var_name, val in user_var_matches:
+        name_low = var_name.lower()
+        if any(tok in name_low for tok in ("user", "login", "account")) and "pass" not in name_low:
+            if not src_username:
+                src_username = val
+                console.print(f"  [green]✓ Found username in source:[/] [bold cyan]{val}[/]")
+        elif any(tok in name_low for tok in ("pass", "secret", "pin", "pwd", "credential")):
+            if not src_password:
+                src_password = val
+                console.print(f"  [green]✓ Found password in source:[/] [bold green]{val}[/]")
+
+    # Also check object literals: username: "value", password: "value"
+    if not src_username or not src_password:
+        obj_matches = _re.findall(
+            r"""["']?(user(?:name)?|login|account|pass(?:word)?|pwd|secret|pin)["']?\s*[:=]\s*["']([^"']{1,64})["']""",
+            html_text,
+            _re.IGNORECASE,
+        )
+        for field, val in obj_matches:
+            field_low = field.lower()
+            if not src_username and any(tok in field_low for tok in ("user", "login", "account")):
+                src_username = val
+                console.print(f"  [green]✓ Found username in source:[/] [bold cyan]{val}[/]")
+            elif not src_password and any(tok in field_low for tok in ("pass", "pwd", "secret", "pin")):
+                src_password = val
+                console.print(f"  [green]✓ Found password in source:[/] [bold green]{val}[/]")
+
+    if src_username and src_password:
+        discovered_pairs.append((src_username, src_password))
 
     # Step 2: Test wordlist pairs against the login form
-    wordlist_pairs = _load_wordlist_pairs()
+    wordlist_pairs = _load_wordlist_pairs(custom_wordlist)
     if wordlist_pairs:
         import time as _time
         total = len(wordlist_pairs)
@@ -653,17 +672,26 @@ def _run_credential_scan(config: AuditorConfig, target_url: str | None = None) -
         print(" " * 80, end="\r", flush=True)
         console.print(f"  [dim]Tested {min(idx, total)}/{total} pairs[/]")
 
+    # Deduplicate discovered pairs
+    unique_pairs: list[tuple[str, str]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for u_val, p_val in discovered_pairs:
+        pair_key = (u_val.strip(), p_val.strip())
+        if pair_key not in seen_pairs:
+            seen_pairs.add(pair_key)
+            unique_pairs.append(pair_key)
+
     # Display results
-    if discovered_pairs:
+    if unique_pairs:
         console.print("")
         result_table = Table(box=box.ROUNDED, show_header=True, title="✓ CREDENTIALS DISCOVERED")
         result_table.add_column("Username", style="bold cyan")
         result_table.add_column("Password", style="bold green on black")
-        for u_val, p_val in discovered_pairs:
+        for u_val, p_val in unique_pairs:
             result_table.add_row(u_val, p_val)
 
         console.print(Panel(result_table, border_style="green", padding=(1, 2)))
-        return discovered_pairs
+        return unique_pairs
     else:
         console.print("\n[yellow]  [-] No matching credentials found in page source or wordlist.[/]\n")
         return []
@@ -1060,6 +1088,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Scan login page for exposed credentials and print them.",
     )
+    parser.add_argument(
+        "--wordlist",
+        type=str,
+        help="Path to custom credentials wordlist file (username:password per line).",
+    )
     return parser
 
 
@@ -1110,8 +1143,15 @@ def main(argv: list[str] | None = None) -> int:
     # Instant single-click URL support: if first argument is a URL, run credential finder immediately!
     if raw_args and raw_args[0].startswith(("http://", "https://")):
         target_url = raw_args[0]
+        custom_wl = None
+        if len(raw_args) > 1 and not raw_args[1].startswith("-"):
+            custom_wl = raw_args[1]
+        elif "--wordlist" in raw_args:
+            w_idx = raw_args.index("--wordlist")
+            if w_idx + 1 < len(raw_args):
+                custom_wl = raw_args[w_idx + 1]
         config = AuditorConfig()
-        _run_credential_scan(config, target_url=target_url)
+        _run_credential_scan(config, target_url=target_url, custom_wordlist=custom_wl)
         return 0
 
     parser = build_arg_parser()
@@ -1159,7 +1199,7 @@ def main(argv: list[str] | None = None) -> int:
                 "--confirm-authorized (or use --dry-run for safe simulation)."
             )
             return 2
-        _run_credential_scan(config)
+        _run_credential_scan(config, custom_wordlist=getattr(args, "wordlist", None))
         return 0
 
     if args.audit:
