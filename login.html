@@ -141,21 +141,37 @@
       const username = document.getElementById("username").value.trim();
       const password = document.getElementById("password").value;
 
-      try {
-        const response = await fetch("/", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ username, password }),
-        });
-        const data = await response.json();
-        if (response.ok) {
-          statusMessage.textContent = data.message || "Login successful!";
-          statusMessage.style.color = "#065f46";
-        } else {
-          statusMessage.textContent = data.message || "Invalid username or password.";
-          statusMessage.style.color = "#991b1b";
+      const payload = JSON.stringify({ username, password });
+      const headers = { "Content-Type": "application/json" };
+
+      // Try the serverless function first (/api/login on Netlify),
+      // then fall back to local server.py (POST /)
+      const endpoints = ["/api/login", "/"];
+      let success = false;
+
+      for (const url of endpoints) {
+        try {
+          const response = await fetch(url, {
+            method: "POST",
+            headers,
+            body: payload,
+          });
+          const data = await response.json();
+          if (response.ok) {
+            statusMessage.textContent = data.message || "Login successful!";
+            statusMessage.style.color = "#065f46";
+          } else {
+            statusMessage.textContent = data.message || "Invalid username or password.";
+            statusMessage.style.color = "#991b1b";
+          }
+          success = true;
+          break;
+        } catch (err) {
+          // This endpoint failed, try next
         }
-      } catch (err) {
+      }
+
+      if (!success) {
         statusMessage.textContent = "Unable to reach server.";
         statusMessage.style.color = "#991b1b";
       }
