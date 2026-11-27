@@ -627,23 +627,25 @@ def _run_credential_scan(config: AuditorConfig, target_url: str | None = None) -
 
     # Display results
     if discovered_creds:
-        # Deduplicate
-        seen_items: set[tuple[str, str]] = set()
-        clean_creds: list[tuple[str, str]] = []
+        # Group into distinct (username, password) pairs
+        pairs_dict: dict[str, str] = {}
+        curr_user = ""
         for k, v in discovered_creds:
-            if (k.lower(), v) not in seen_items:
-                seen_items.add((k.lower(), v))
-                clean_creds.append((k, v))
+            if k == "Username":
+                curr_user = v
+            elif k == "Password" and curr_user:
+                pairs_dict[curr_user] = v
+                curr_user = ""
 
         console.print("")
         result_table = Table(box=box.ROUNDED, show_header=True, title="✓ CREDENTIALS DISCOVERED")
-        result_table.add_column("Field", style="bold cyan")
-        result_table.add_column("Value", style="bold green on black")
-        for f_name, f_val in clean_creds:
-            result_table.add_row(f_name, f_val)
+        result_table.add_column("Username", style="bold cyan")
+        result_table.add_column("Password", style="bold green on black")
+        for u_val, p_val in pairs_dict.items():
+            result_table.add_row(u_val, p_val)
 
         console.print(Panel(result_table, border_style="green", padding=(1, 2)))
-        return clean_creds
+        return list(pairs_dict.items())
     else:
         console.print("\n[yellow]  [-] No matching credentials found in page source or wordlist.[/]\n")
         return []
